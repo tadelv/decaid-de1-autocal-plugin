@@ -12,12 +12,13 @@ const dflow = { title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour
 function runtime(saved) {
   let plugin, stored = saved;
   const posts = [], writes = [];
-  const h = { current: 1, state: 'idle', workflow: { profile: structuredClone(filter) }, machine: { model: 'DE1Pro', serialNumber: serial },
+  const h = { current: 1, state: 'idle', infoUnavailable: false, workflow: { profile: structuredClone(filter) }, machine: { model: 'DE1Pro', serialNumber: serial },
     history: [{ timestamp: '2026-11-26T12:00:00.000000' }], posts, writes, stored: () => structuredClone(stored) };
   plugin = vm.runInNewContext(payload.plugin + '\ncreatePlugin', {
     setTimeout, clearTimeout,
     fetch: async (url, init = {}) => {
       const path = new URL(url).pathname;
+      if (path === '/api/v1/machine/info' && h.infoUnavailable) return { ok: false, status: 503, json: async () => ({}) };
       let body;
       if (path === '/api/v1/machine/info') body = h.machine;
       else if (path === '/api/v1/workflow') body = h.workflow;
@@ -100,6 +101,52 @@ function open(h) {
   });
   return Object.assign(page, { elements });
 }
+
+test('Check again on the generated page explicitly retries the controller after automatic reads are exhausted', { timeout: 8000 }, async () => {
+  const h = runtime(null); h.infoUnavailable = true;
+  try {
+    await h.start(); assert.equal(h.status().held, 'read_failed:/machine/info');
+    h.infoUnavailable = false;
+    const page = open(h); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.status().ready, false, 'page polling must not secretly rearm calibration');
+    assert.equal(page.recoveries.length, 0);
+    await page.elements.refresh.listeners.click();
+    assert.equal(page.recoveries.length, 1);
+    assert.equal(page.recoveries[0].action, 'retry_read');
+    assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+    assert.equal(h.posts.length, 0);
+    assert.match(page.elements.mode.textContent, /Automatic/);
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const mode of ['manual', 'auto']) test(`the generated page accepts an outside ${mode} edit without a pending write or a reset`, async () => {
+  const seed = runtime(null); let h;
+  try {
+    seed.current = 2; await seed.start(); await seed.mode('manual', 2);
+    if (mode === 'auto') await seed.mode('auto');
+    const saved = seed.stored(); seed.plugin.onUnload();
+    h = runtime(saved); h.current = mode === 'manual' ? 1 : 2; await h.start();
+    if (mode === 'auto') { h.current = 1; await h.mode('manual', 2); }
+    assert.equal(h.status().held, 'external_change_detected');
+    assert.equal(h.status().unresolvedIntent, null);
+    const page = open(h); await new Promise(resolve => setImmediate(resolve));
+    const e = page.elements;
+    assert.equal(e['recovery-panel'].hidden, false);
+    assert.match(e['recovery-values'].textContent, mode === 'manual' ? /Mode: Manual · current machine value ×1\.000/
+      : /Mode: Automatic · current machine value ×1\.000/);
+    assert.doesNotMatch(e['recovery-values'].textContent, /paused request/);
+    assert.match(e.recover.textContent, /Use ×1\.000 and resume/);
+    assert.match(e['recovery-confirm-text'].textContent, /checked this machine and current value/);
+    e['recovery-confirm'].checked = true; e['recovery-confirm'].listeners.change();
+    await e.recover.listeners.click();
+    assert.equal(page.recoveries.length, 1); assert.equal(page.recoveries[0].action, 'accept_current');
+    assert.equal(page.recoveries[0].confirmCurrent, true); assert.equal(page.recoveries[0].confirmSettled, undefined);
+    assert.equal(h.status().held, null); assert.equal(h.status().profile.mode, mode);
+    assert.equal(h.status().profile.manualValue, mode === 'manual' ? 1 : null);
+    assert.equal(h.status().profile.rememberedManual, mode === 'manual' ? 1 : 2);
+    assert.equal(e['manual-value'].value, mode === 'manual' ? '1.000' : '2.000'); assert.equal(h.posts.length, 0);
+  } finally { seed.plugin.onUnload(); h?.plugin.onUnload(); }
+});
 
 test('the generated page commits an Automatic reload through the compiled controller with zero commands', async () => {
   const h = await held('auto'), page = open(h);

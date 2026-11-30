@@ -12,20 +12,23 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       wrong_machine: 'Connect the DE1 selected in the plugin settings before continuing.',
       expected_serial_required: 'Enter your DE1 serial number in the plugin settings first.',
       external_change_detected: 'The value was changed outside this plugin. Check it before continuing.',
-      enable_only_while_idle: 'Wait until your machine is idle before enabling calibration.',
-      startup_context_changed: 'The machine or profile changed during setup. Check both before continuing.',
+      calibration_value_review_required: 'The current value differs from the saved calibration. Review it below to resume.',
+      enable_only_while_idle: 'Wait until your machine is idle, then tap Check again.',
+      startup_context_changed: 'The machine or profile changed during setup. Check both, then tap Check again.',
       unsupported_live_multiplier: 'The machine value is outside the supported range.',
       unresolved_write_intent: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_outcome_unresolved: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_verification_failed: 'The last change could not be checked on the machine. Do not retry yet; tap Check again to review recovery.'
     };
     if (typeof messages[reason] === 'string') return messages[reason];
-    if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read. Check its connection.';
+    if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read. Check its connection, then tap Check again to resume.';
     if (String(reason).indexOf('storage_') === 0 || reason === 'invalid_saved_state') return 'The saved settings could not be safely loaded or saved. Check the support code below.';
     return 'Calibration needs attention. Check the support code below before continuing.';
   }
   function resultMessage(reason) {
     var messages = {
+      read_retry: 'Checking the machine again after a temporary read failure.',
+      reads_resumed: 'Connection restored. No calibration change was sent.',
       recovered_manual: 'The checked value was kept in Manual. No new calibration change was sent.',
       recovered_auto: 'The checked value was kept in Automatic as the new starting value. No new calibration change was sent.',
       auto_started_from_current: 'Automatic starts from the current machine value. No new calibration change was sent.',
@@ -46,10 +49,12 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
   }
   function recoveryMessage(r) {
     if (!r) return '';
-    if (r.available) return 'Paused request ' + fixed(r.command) + '; the machine now reads ' + fixed(r.value) + '. ' +
+    if (r.available) return (r.action === 'accept_current' ? 'The machine now reads ' + fixed(r.value) + '. '
+      : 'Paused request ' + fixed(r.command) + '; the machine now reads ' + fixed(r.value) + '. ') +
       (r.mode === 'manual' ? 'This keeps the profile in Manual and saves the current value as its manual value.'
         : 'This keeps the profile in Automatic and uses the current value as its new starting value.') +
-      ' Confirm only after checking that the previous change has finished; no calibration command is sent.';
+      (r.action === 'accept_current' ? ' Confirm this machine and value to resume; no calibration command is sent.'
+        : ' Confirm only after checking that the previous change has finished; no calibration command is sent.');
     var messages = { recovery_profile_mismatch: 'Select the profile of the paused change, then tap Check again.',
       machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
       wrong_machine: 'Connect the selected DE1 before reviewing recovery.' };
@@ -84,7 +89,8 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       : s.held ? pauseMessage(s.held) : outside ? 'The value on your machine was changed outside this plugin.' : '';
     return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, controlsHelp: help, notice: notice,
       recovery: s.recovery || null, recoveryText: recoveryMessage(s.recovery), verificationFailure: s.verificationFailure || null,
-      profile: profile, context: s.context || null, canSetMode: s.canSetMode === true && !unavailable && number(value),
+      profile: profile, context: s.context || null, canRetryRead: s.canRetryRead === true,
+      canSetMode: s.canSetMode === true && !unavailable && number(value),
       automatic: !!s.enabled && !!s.ready && !s.stopped && !s.held && !manual,
       outsideUpdater: outside,
       lastTarget: fitted ? fitted.fit.multiplier : null, coverage: fitted ? fitted.fit.coverageSeconds : null,
@@ -173,9 +179,9 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
         '<div class="value" id="value">—</div><p class="muted" id="read-time">Checking your machine…</p><p id="mode" role="status" aria-live="polite"></p>' +
         '<form id="override-form"><label for="manual-value">Manual value (0.350–2.000)</label><div class="controls"><button type="button" id="use-auto">Auto</button><input id="manual-value" type="text" inputmode="decimal" autocomplete="off" maxlength="8" aria-label="Manual value, 0.350 to 2.000"><button type="submit" id="set-manual">Use manual</button></div></form>' +
         '<p class="muted" id="control-help">Auto starts from the value your machine shows now, then uses new shots.</p><p class="muted" id="action-message" role="status" aria-live="polite"></p>' +
-        '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> I checked this machine and value, and the previous change has finished.</label><button type="button" id="recover" disabled>Keep current value</button></section>' +
+        '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> <span id="recovery-confirm-text">I checked this machine and value, and the previous change has finished.</span></label><button type="button" id="recover" disabled>Keep current value</button></section>' +
         '<details id="fit-details"><summary>More details</summary><dl><div><dt>Verification checks</dt><dd id="verification">—</dd></div><div><dt>Last suggested value</dt><dd id="target">—</dd></div><div><dt>Last value set</dt><dd id="applied">—</dd></div><div><dt>Shot data used</dt><dd id="coverage">—</dd></div><div><dt>Shot</dt><dd id="shot">—</dd></div><div><dt>Data notes</dt><dd id="warnings">—</dd></div><div><dt>Last update</dt><dd id="result">—</dd></div><div><dt>Support code</dt><dd id="support-code">—</dd></div></dl>' +
-        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled; Check again can keep a paused change’s current value in that profile’s own Auto or Manual mode without sending a calibration command. Manual values follow profile names, even after recipe edits. Profiles with the same name share a value; renamed profiles need a new choice.</footer></details>' +
+        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. Manual values follow profile names, even after recipe edits. Profiles with the same name share a value; renamed profiles need a new choice.</footer></details>' +
         '<p class="muted" id="message"></p>' +
         '<nav><button type="button" id="refresh">Check again</button><button type="button" id="close">Close</button></nav></section>' +
         '<script>(' + pageClient.toString() + ')(' + scriptJson(model()) + ',' + scriptJson(returnTo) + ');</script></body></html>' };
@@ -188,7 +194,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     function size() { if (stopped) return; var card = document.getElementById('card'), box = card.getBoundingClientRect(); post({ type: 'streamline:size', width: Math.ceil(box.width), height: Math.ceil(card.scrollHeight || box.height) }); }
     function buttons() {
       var allowed = latest && latest.canSetMode && !changing && !mustRefresh;
-      document.getElementById('refresh').disabled = changing;
+      document.getElementById('refresh').disabled = changing || busy;
       document.getElementById('manual-value').disabled = !allowed;
       document.getElementById('set-manual').disabled = !allowed || busy;
       document.getElementById('use-auto').disabled = !allowed || busy;
@@ -198,7 +204,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       var previous = latest && latest.recovery, next = m.recovery;
       // Consent belongs to one exact reviewed request: context, profile, mode, value, paused command and pending intent.
       if (!previous || !next || previous.context !== next.context || previous.profileKey !== next.profileKey || previous.value !== next.value ||
-          previous.mode !== next.mode || previous.command !== next.command || previous.intent !== next.intent || !next.available) {
+          previous.mode !== next.mode || previous.command !== next.command || previous.intent !== next.intent || previous.action !== next.action || !next.available) {
         recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
       }
       latest = m;
@@ -206,11 +212,16 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       document.getElementById('recovery-confirm').disabled = !next || !next.available || changing;
       text('recovery-summary', next ? (next.model || '') + (next.serial ? ' · ' + next.serial : '') +
         (next.profileTitle ? ' · ' + next.profileTitle : '') + ' — ' + (m.recoveryText || 'Review the paused change before continuing.') : '');
+      var accept = next && next.action === 'accept_current';
+      text('recovery-heading', accept ? 'Review current calibration' : 'Review the paused change');
+      text('recovery-confirm-text', accept ? 'I checked this machine and current value.'
+        : 'I checked this machine and value, and the previous change has finished.');
       text('recovery-values', next && typeof next.mode === 'string'
-        ? 'Mode: ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') + ' · paused request ' + multiplier(next.command) +
-          ' · current machine value ' + multiplier(next.value) : '');
+        ? 'Mode: ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') +
+          (accept ? '' : ' · paused request ' + multiplier(next.command)) + ' · current machine value ' + multiplier(next.value) : '');
       text('recover', next && typeof next.value === 'number' && typeof next.mode === 'string'
-        ? 'Keep ' + multiplier(next.value) + ' in ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') : 'Keep current value');
+        ? accept ? 'Use ' + multiplier(next.value) + ' and resume'
+          : 'Keep ' + multiplier(next.value) + ' in ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') : 'Keep current value');
       text('verification', m.verificationFailure && Array.isArray(m.verificationFailure.reasons) ? m.verificationFailure.reasons.join(', ') : '—');
       text('profile-title', m.profile ? 'Profile: ' + m.profile.title : 'No profile available yet');
       if (dirty && edit && m.profile && (edit.profileKey !== m.profile.key || edit.context !== m.context)) {
@@ -245,6 +256,27 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       } catch (error) {
         if (!stopped) { mustRefresh = true; buttons(); text('value', '—'); text('read-time', 'Cannot read the machine'); text('message', 'Check the machine connection, then tap Check again.'); text('action-message', 'Tap Check again before changing a value.'); size(); }
       } finally { clearTimeout(timeout); busy = false; controller = null; if (!stopped) buttons(); }
+    }
+    async function checkAgain() {
+      if (stopped || changing || busy) return;
+      dirty = false; edit = null; recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
+      mustRefresh = false; text('action-message', '');
+      if (latest && latest.canRetryRead) {
+        var bound = { action: 'retry_read', context: latest.context, profileKey: latest.profile ? latest.profile.key : null };
+        changing = true; buttons(); text('action-message', 'Reconnecting to the machine…');
+        var command = new AbortController(), timeout = setTimeout(function () { command.abort(); }, 30000);
+        try {
+          var url = new URL(window.location.href); url.pathname = url.pathname.replace(/\/ui\/?$/, '/recover'); url.search = '';
+          var response = await fetch(url.href, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: command.signal,
+            body: JSON.stringify(bound) });
+          var result = await response.json();
+          if (!stopped) text('action-message', response.ok && result.saved === true && result.calibrationCommandSent === false
+            ? 'Connection restored. No calibration change was sent.' : 'Review the connection or current value below before continuing.');
+        } catch (error) {
+          if (!stopped) { mustRefresh = true; text('action-message', 'Connection retry was not confirmed. Tap Check again to refresh.'); }
+        } finally { clearTimeout(timeout); changing = false; if (!stopped) buttons(); }
+      }
+      await refresh();
     }
     async function changeMode(mode) {
       if (stopped || changing || busy || mustRefresh || !latest || !latest.canSetMode) return;
@@ -286,8 +318,10 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       var command = new AbortController(), timeout = setTimeout(function () { command.abort(); }, 30000);
       try {
         var url = new URL(window.location.href); url.pathname = url.pathname.replace(/\/ui\/?$/, '/recover'); url.search = '';
+        var body = { context: bound.context, profileKey: bound.profileKey, value: bound.value, action: bound.action || 'reload_current' };
+        if (body.action === 'accept_current') body.confirmCurrent = true; else body.confirmSettled = true;
         var response = await fetch(url.href, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: command.signal,
-          body: JSON.stringify({ context: bound.context, profileKey: bound.profileKey, value: bound.value, confirmSettled: true, action: 'reload_current' }) });
+          body: JSON.stringify(body) });
         var result = await response.json();
         if (!response.ok || result.saved !== true || result.calibrationCommandSent !== false) throw new Error('recovery_not_confirmed');
         if (!stopped) {
@@ -312,15 +346,11 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     document.getElementById('use-auto').addEventListener('click', function () { return changeMode('auto'); });
     document.getElementById('recovery-confirm').addEventListener('change', function () {
       var r = latest && latest.recovery;
-      recoveryConsent = document.getElementById('recovery-confirm').checked && r && r.available ? { context: r.context, profileKey: r.profileKey, value: r.value } : null;
+      recoveryConsent = document.getElementById('recovery-confirm').checked && r && r.available ? { context: r.context, profileKey: r.profileKey, value: r.value, action: r.action } : null;
       buttons();
     });
     document.getElementById('recover').addEventListener('click', recoverCurrent);
-    document.getElementById('refresh').addEventListener('click', function () {
-      if (changing) return;
-      dirty = false; edit = null; recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
-      mustRefresh = false; text('action-message', ''); return refresh();
-    });
+    document.getElementById('refresh').addEventListener('click', checkAgain);
     document.getElementById('close').addEventListener('click', function () {
       cleanup();
       if (window.parent !== window) post({ type: 'streamline:close' });
