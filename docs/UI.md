@@ -1,4 +1,4 @@
-# Auto Flow Calibration UI — 2.0.3
+# Auto Flow Calibration UI — 2.0.4
 
 The Brew multiplier and Manual/Auto controls belong to the **original `auto-flow-cal.reaplugin`**. The temporary `-updater` identity is retired as a product and has been removed from p85pro after the original-ID build was verified ready. The operator-approved install retained actual **0.835** calibration, checked the real read-only UI routes and left the old original state untouched. Version 2 consolidates the tested 0.4.0 behavior; it does not introduce a different estimator.
 
@@ -25,13 +25,13 @@ Captured during the 2026-11-26 fixture validation. Overlay screenshots are cropp
 ## Display and controls
 
 - Brew shows the last-read machine value, for example **×0.835**, or **M×0.835** in Manual. An unavailable value is `Cal —`, never a fitted estimate masquerading as the actual setting.
-- Tap it to open the responsive light/dark overlay. Settings → Extensions also has an Open action. The overlay refreshes with identity/calibration/identity reads; opening, refreshing and reading status never apply calibration or enable anything.
+- Tap it to open the responsive light/dark overlay. Settings → Extensions also has an Open action. The overlay refreshes with identity/calibration/identity reads; opening, automatic polling and reading status never apply calibration or rearm a paused controller.
 - The main copy explains the current mode and next action. Optional More details exposes the estimate, support, warnings and support code without presenting internal identifiers as the main explanation.
 - Use manual accepts 0.350–2.000 at three-decimal resolution. **Auto** starts from the value the machine shows at that moment, sends no calibration command and recalls nothing, then uses only subsequent usable shots. Selecting Auto while already in Automatic is allowed when the controls are otherwise safe, so the start value can be rebased deliberately.
 - The Manual field offers the saved Manual value even while Automatic runs at a different live value; typing does not save it, and selecting Auto never overwrites it.
-- Controls require master enable, an exact serial pin, a ready controller, fresh identity/context, between-shot state and successful persistence. Stale drafts or ambiguous requests require Check again; no silent retry.
+- Controls require master enable, an exact serial pin, a ready controller, fresh identity/context, between-shot state and successful persistence. Stale drafts or ambiguous commands require Check again; calibration commands are never silently retried. Temporary read failures have bounded retries.
 
-The HTTP endpoints are `status`, `skin`, `ui`, `view`, `mode` and `recover`. The `changed` WebSocket invalidates only the skin. The original manifest declares these endpoints and `emit`/`events.machine`; endpoint declarations are not optional under Decaid's routing rules. Read-only endpoints reject mutation attempts. Explicit POST `mode` changes a selection (Automatic rebases only that profile's starting value to the live reading and sends nothing); POST `recover` adopts a reviewed current value in the profile's own mode without sending it to the machine.
+The HTTP endpoints are `status`, `skin`, `ui`, `view`, `mode` and `recover`. The `changed` WebSocket invalidates only the skin. The original manifest declares these endpoints and `emit`/`events.machine`; endpoint declarations are not optional under Decaid's routing rules. Read-only endpoints reject mutation attempts. Explicit POST `mode` changes a selection (Automatic rebases only that profile's starting value to the live reading and sends nothing); POST `recover` explicitly retries an exhausted connection or adopts a reviewed current value in the profile's own mode without sending it to the machine.
 
 ## Automatic, and the remembered Manual value
 
@@ -39,9 +39,19 @@ The HTTP endpoints are `status`, `skin`, `ui`, `view`, `mode` and `recover`. The
 
 A saved Manual value is remembered per profile title, separately from the active mode, across reads, restarts and profile switches. Returning to a profile still recalls its last effective Automatic value or its active Manual choice; the remembered Manual value of an Automatic profile is not used for that recall.
 
-## Reviewing a paused change in 2.0.2 (unchanged)
+## Read failures and outside changes in 2.0.4
 
-**Check again** reviews the current workflow, target, state and saved request while calibration is paused. It never clears the pause or resends a calibration command by itself. The profile shown follows Decaid's current workflow, even while paused.
+Temporary controller read failures get up to three attempts, with 0.5-second and 1-second waits. Each GET has a 5-second deadline. Retrying a machine snapshot restarts its whole identity/workflow/state/calibration observation; there is no cross-call cache. Initially missing machine identity is retryable, but a positively different serial or unsupported model is not accepted.
+
+After attempts run out, **Check again** explicitly sends `recover` with `action: 'retry_read'` to recheck and resume without restarting. Interrupted or busy startup can also be retried once the machine is idle. Opening or polling the page does not send this POST. No saved machine calibration command is replayed.
+
+A paused outside edit, or a read retry that finds a different saved/current value, offers **Review current calibration** and **Use ×… and resume**. There is no invented paused request. Confirm **I checked this machine and current value.** The client sends `action: 'accept_current'` with `confirmCurrent: true`, bound to the reviewed machine, profile, mode, state and value. Auto rebases only the selected profile and preserves remembered Manual; Manual replaces its active and remembered Manual value with the checked reading. Other choices, the baseline and shot records are not deleted. Only new usable shots after resuming may teach Auto.
+
+Both paths require fresh context, a safe machine state and acknowledged persistence, and send no calibration command. Neither is available while a real unresolved write intent is retained. Changed context or a missing acknowledgement claims no successful resume; a changed live value after saving requires a fresh review rather than an automatic resend or reset.
+
+## Reviewing an unresolved machine write (2.0.2 policy retained)
+
+For a retained machine-write request, **Check again** reviews the current workflow, target, state and saved request while calibration is paused. It never clears the pause or resends a calibration command by itself. The profile shown follows Decaid's current workflow, even while paused.
 
 If the supported pinned machine is idle and the profile matches the paused request, a recovery panel appears. It shows the profile's mode, the multiplier that was requested and the value the machine reports now; those two values may differ. There is no free-form target field — recovery can only accept the freshly read value. After independently checking that the previous operation has finished, tick the confirmation and tap the button, which names both the value and the mode it keeps:
 
@@ -73,6 +83,8 @@ The temporary 0.4.0 implementation passed controller/browser regressions and nat
 **Accepted keyboard issue:** closing Android's keyboard can leave the overlay too small until it is scrolled. The operator accepted scrolling as a workaround for the first version; this task does not claim a resize fix.
 
 Current regression tests exercise the compiled original-ID bundle, parser contract, escaped/untrusted text, framing-origin extraction, failed reads, stale context, explicit Manual/Auto requests, polling cleanup, decimal validation, duplicate prevention and storage failures. With `STREAMLINE_SOURCE` supplied, the actual Streamline parser is also tested; CI explicitly skips that optional case without the checkout.
+
+**2.0.4 recovery changes are validated by automated tests only.** Compiled-controller and generated-page tests exercise early or temporarily empty machine info, workflow/history/shot read failures, bounded timeouts, explicit retry after exhaustion, outside-value acceptance in both modes, retained settings across restart, new-shot learning versus delayed events, storage failures, interruption, context invalidation and real unresolved-write protection. There is no reset button, new hardware validation or host-queue cancellation guarantee. [2.0.4 release notes](RELEASE-2.0.4.md).
 
 **2.0.3 Automatic-start behavior is validated by automated tests only.** The compiled bundle and the generated page client are exercised together with a simulated DOM, transport and storage: Automatic from the live value with zero calibration commands despite an older Automatic value, baseline and remembered Manual value; the remembered Manual staying visible and reapplied; unsaved form text ignored; restart and profile recall; a delayed pre-start shot rejected while a new shot still learns; and a lost storage acknowledgement reporting no success. **2.0.2 recovery** keeps its own coverage (mode preservation, zero commands, delayed-shot rejection). No tablet, phone, emulator, DE1, scale, Bluetooth, firmware or native-storage check was performed for either change, and no hardware result is claimed. [2.0.3 release notes](RELEASE-2.0.3.md) · [2.0.2 release notes](RELEASE-2.0.2.md).
 

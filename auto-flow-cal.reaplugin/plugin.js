@@ -1,4 +1,4 @@
-var FLOW_CAL_METADATA = {"id":"auto-flow-cal.reaplugin","version":"2.0.3"};
+var FLOW_CAL_METADATA = {"id":"auto-flow-cal.reaplugin","version":"2.0.4"};
 function createMeasurementHelpers() {
   var ALLOWED_MODELS = ["DE1", "DE1Plus", "DE1Pro", "DE1XL", "DE1Cafe", "DE1XXL", "DE1XXXL"];
   function finite(value) {
@@ -244,20 +244,23 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       wrong_machine: 'Connect the DE1 selected in the plugin settings before continuing.',
       expected_serial_required: 'Enter your DE1 serial number in the plugin settings first.',
       external_change_detected: 'The value was changed outside this plugin. Check it before continuing.',
-      enable_only_while_idle: 'Wait until your machine is idle before enabling calibration.',
-      startup_context_changed: 'The machine or profile changed during setup. Check both before continuing.',
+      calibration_value_review_required: 'The current value differs from the saved calibration. Review it below to resume.',
+      enable_only_while_idle: 'Wait until your machine is idle, then tap Check again.',
+      startup_context_changed: 'The machine or profile changed during setup. Check both, then tap Check again.',
       unsupported_live_multiplier: 'The machine value is outside the supported range.',
       unresolved_write_intent: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_outcome_unresolved: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_verification_failed: 'The last change could not be checked on the machine. Do not retry yet; tap Check again to review recovery.'
     };
     if (typeof messages[reason] === 'string') return messages[reason];
-    if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read. Check its connection.';
+    if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read. Check its connection, then tap Check again to resume.';
     if (String(reason).indexOf('storage_') === 0 || reason === 'invalid_saved_state') return 'The saved settings could not be safely loaded or saved. Check the support code below.';
     return 'Calibration needs attention. Check the support code below before continuing.';
   }
   function resultMessage(reason) {
     var messages = {
+      read_retry: 'Checking the machine again after a temporary read failure.',
+      reads_resumed: 'Connection restored. No calibration change was sent.',
       recovered_manual: 'The checked value was kept in Manual. No new calibration change was sent.',
       recovered_auto: 'The checked value was kept in Automatic as the new starting value. No new calibration change was sent.',
       auto_started_from_current: 'Automatic starts from the current machine value. No new calibration change was sent.',
@@ -278,10 +281,12 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
   }
   function recoveryMessage(r) {
     if (!r) return '';
-    if (r.available) return 'Paused request ' + fixed(r.command) + '; the machine now reads ' + fixed(r.value) + '. ' +
+    if (r.available) return (r.action === 'accept_current' ? 'The machine now reads ' + fixed(r.value) + '. '
+      : 'Paused request ' + fixed(r.command) + '; the machine now reads ' + fixed(r.value) + '. ') +
       (r.mode === 'manual' ? 'This keeps the profile in Manual and saves the current value as its manual value.'
         : 'This keeps the profile in Automatic and uses the current value as its new starting value.') +
-      ' Confirm only after checking that the previous change has finished; no calibration command is sent.';
+      (r.action === 'accept_current' ? ' Confirm this machine and value to resume; no calibration command is sent.'
+        : ' Confirm only after checking that the previous change has finished; no calibration command is sent.');
     var messages = { recovery_profile_mismatch: 'Select the profile of the paused change, then tap Check again.',
       machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
       wrong_machine: 'Connect the selected DE1 before reviewing recovery.' };
@@ -316,7 +321,8 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       : s.held ? pauseMessage(s.held) : outside ? 'The value on your machine was changed outside this plugin.' : '';
     return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, controlsHelp: help, notice: notice,
       recovery: s.recovery || null, recoveryText: recoveryMessage(s.recovery), verificationFailure: s.verificationFailure || null,
-      profile: profile, context: s.context || null, canSetMode: s.canSetMode === true && !unavailable && number(value),
+      profile: profile, context: s.context || null, canRetryRead: s.canRetryRead === true,
+      canSetMode: s.canSetMode === true && !unavailable && number(value),
       automatic: !!s.enabled && !!s.ready && !s.stopped && !s.held && !manual,
       outsideUpdater: outside,
       lastTarget: fitted ? fitted.fit.multiplier : null, coverage: fitted ? fitted.fit.coverageSeconds : null,
@@ -405,9 +411,9 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
         '<div class="value" id="value">—</div><p class="muted" id="read-time">Checking your machine…</p><p id="mode" role="status" aria-live="polite"></p>' +
         '<form id="override-form"><label for="manual-value">Manual value (0.350–2.000)</label><div class="controls"><button type="button" id="use-auto">Auto</button><input id="manual-value" type="text" inputmode="decimal" autocomplete="off" maxlength="8" aria-label="Manual value, 0.350 to 2.000"><button type="submit" id="set-manual">Use manual</button></div></form>' +
         '<p class="muted" id="control-help">Auto starts from the value your machine shows now, then uses new shots.</p><p class="muted" id="action-message" role="status" aria-live="polite"></p>' +
-        '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> I checked this machine and value, and the previous change has finished.</label><button type="button" id="recover" disabled>Keep current value</button></section>' +
+        '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> <span id="recovery-confirm-text">I checked this machine and value, and the previous change has finished.</span></label><button type="button" id="recover" disabled>Keep current value</button></section>' +
         '<details id="fit-details"><summary>More details</summary><dl><div><dt>Verification checks</dt><dd id="verification">—</dd></div><div><dt>Last suggested value</dt><dd id="target">—</dd></div><div><dt>Last value set</dt><dd id="applied">—</dd></div><div><dt>Shot data used</dt><dd id="coverage">—</dd></div><div><dt>Shot</dt><dd id="shot">—</dd></div><div><dt>Data notes</dt><dd id="warnings">—</dd></div><div><dt>Last update</dt><dd id="result">—</dd></div><div><dt>Support code</dt><dd id="support-code">—</dd></div></dl>' +
-        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled; Check again can keep a paused change’s current value in that profile’s own Auto or Manual mode without sending a calibration command. Manual values follow profile names, even after recipe edits. Profiles with the same name share a value; renamed profiles need a new choice.</footer></details>' +
+        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. Manual values follow profile names, even after recipe edits. Profiles with the same name share a value; renamed profiles need a new choice.</footer></details>' +
         '<p class="muted" id="message"></p>' +
         '<nav><button type="button" id="refresh">Check again</button><button type="button" id="close">Close</button></nav></section>' +
         '<script>(' + pageClient.toString() + ')(' + scriptJson(model()) + ',' + scriptJson(returnTo) + ');</script></body></html>' };
@@ -420,7 +426,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     function size() { if (stopped) return; var card = document.getElementById('card'), box = card.getBoundingClientRect(); post({ type: 'streamline:size', width: Math.ceil(box.width), height: Math.ceil(card.scrollHeight || box.height) }); }
     function buttons() {
       var allowed = latest && latest.canSetMode && !changing && !mustRefresh;
-      document.getElementById('refresh').disabled = changing;
+      document.getElementById('refresh').disabled = changing || busy;
       document.getElementById('manual-value').disabled = !allowed;
       document.getElementById('set-manual').disabled = !allowed || busy;
       document.getElementById('use-auto').disabled = !allowed || busy;
@@ -430,7 +436,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       var previous = latest && latest.recovery, next = m.recovery;
       // Consent belongs to one exact reviewed request: context, profile, mode, value, paused command and pending intent.
       if (!previous || !next || previous.context !== next.context || previous.profileKey !== next.profileKey || previous.value !== next.value ||
-          previous.mode !== next.mode || previous.command !== next.command || previous.intent !== next.intent || !next.available) {
+          previous.mode !== next.mode || previous.command !== next.command || previous.intent !== next.intent || previous.action !== next.action || !next.available) {
         recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
       }
       latest = m;
@@ -438,11 +444,16 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       document.getElementById('recovery-confirm').disabled = !next || !next.available || changing;
       text('recovery-summary', next ? (next.model || '') + (next.serial ? ' · ' + next.serial : '') +
         (next.profileTitle ? ' · ' + next.profileTitle : '') + ' — ' + (m.recoveryText || 'Review the paused change before continuing.') : '');
+      var accept = next && next.action === 'accept_current';
+      text('recovery-heading', accept ? 'Review current calibration' : 'Review the paused change');
+      text('recovery-confirm-text', accept ? 'I checked this machine and current value.'
+        : 'I checked this machine and value, and the previous change has finished.');
       text('recovery-values', next && typeof next.mode === 'string'
-        ? 'Mode: ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') + ' · paused request ' + multiplier(next.command) +
-          ' · current machine value ' + multiplier(next.value) : '');
+        ? 'Mode: ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') +
+          (accept ? '' : ' · paused request ' + multiplier(next.command)) + ' · current machine value ' + multiplier(next.value) : '');
       text('recover', next && typeof next.value === 'number' && typeof next.mode === 'string'
-        ? 'Keep ' + multiplier(next.value) + ' in ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') : 'Keep current value');
+        ? accept ? 'Use ' + multiplier(next.value) + ' and resume'
+          : 'Keep ' + multiplier(next.value) + ' in ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') : 'Keep current value');
       text('verification', m.verificationFailure && Array.isArray(m.verificationFailure.reasons) ? m.verificationFailure.reasons.join(', ') : '—');
       text('profile-title', m.profile ? 'Profile: ' + m.profile.title : 'No profile available yet');
       if (dirty && edit && m.profile && (edit.profileKey !== m.profile.key || edit.context !== m.context)) {
@@ -477,6 +488,27 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       } catch (error) {
         if (!stopped) { mustRefresh = true; buttons(); text('value', '—'); text('read-time', 'Cannot read the machine'); text('message', 'Check the machine connection, then tap Check again.'); text('action-message', 'Tap Check again before changing a value.'); size(); }
       } finally { clearTimeout(timeout); busy = false; controller = null; if (!stopped) buttons(); }
+    }
+    async function checkAgain() {
+      if (stopped || changing || busy) return;
+      dirty = false; edit = null; recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
+      mustRefresh = false; text('action-message', '');
+      if (latest && latest.canRetryRead) {
+        var bound = { action: 'retry_read', context: latest.context, profileKey: latest.profile ? latest.profile.key : null };
+        changing = true; buttons(); text('action-message', 'Reconnecting to the machine…');
+        var command = new AbortController(), timeout = setTimeout(function () { command.abort(); }, 30000);
+        try {
+          var url = new URL(window.location.href); url.pathname = url.pathname.replace(/\/ui\/?$/, '/recover'); url.search = '';
+          var response = await fetch(url.href, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: command.signal,
+            body: JSON.stringify(bound) });
+          var result = await response.json();
+          if (!stopped) text('action-message', response.ok && result.saved === true && result.calibrationCommandSent === false
+            ? 'Connection restored. No calibration change was sent.' : 'Review the connection or current value below before continuing.');
+        } catch (error) {
+          if (!stopped) { mustRefresh = true; text('action-message', 'Connection retry was not confirmed. Tap Check again to refresh.'); }
+        } finally { clearTimeout(timeout); changing = false; if (!stopped) buttons(); }
+      }
+      await refresh();
     }
     async function changeMode(mode) {
       if (stopped || changing || busy || mustRefresh || !latest || !latest.canSetMode) return;
@@ -518,8 +550,10 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       var command = new AbortController(), timeout = setTimeout(function () { command.abort(); }, 30000);
       try {
         var url = new URL(window.location.href); url.pathname = url.pathname.replace(/\/ui\/?$/, '/recover'); url.search = '';
+        var body = { context: bound.context, profileKey: bound.profileKey, value: bound.value, action: bound.action || 'reload_current' };
+        if (body.action === 'accept_current') body.confirmCurrent = true; else body.confirmSettled = true;
         var response = await fetch(url.href, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: command.signal,
-          body: JSON.stringify({ context: bound.context, profileKey: bound.profileKey, value: bound.value, confirmSettled: true, action: 'reload_current' }) });
+          body: JSON.stringify(body) });
         var result = await response.json();
         if (!response.ok || result.saved !== true || result.calibrationCommandSent !== false) throw new Error('recovery_not_confirmed');
         if (!stopped) {
@@ -544,15 +578,11 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     document.getElementById('use-auto').addEventListener('click', function () { return changeMode('auto'); });
     document.getElementById('recovery-confirm').addEventListener('change', function () {
       var r = latest && latest.recovery;
-      recoveryConsent = document.getElementById('recovery-confirm').checked && r && r.available ? { context: r.context, profileKey: r.profileKey, value: r.value } : null;
+      recoveryConsent = document.getElementById('recovery-confirm').checked && r && r.available ? { context: r.context, profileKey: r.profileKey, value: r.value, action: r.action } : null;
       buttons();
     });
     document.getElementById('recover').addEventListener('click', recoverCurrent);
-    document.getElementById('refresh').addEventListener('click', function () {
-      if (changing) return;
-      dirty = false; edit = null; recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
-      mustRefresh = false; text('action-message', ''); return refresh();
-    });
+    document.getElementById('refresh').addEventListener('click', checkAgain);
     document.getElementById('close').addEventListener('click', function () {
       cleanup();
       if (window.parent !== window) post({ type: 'streamline:close' });
@@ -584,7 +614,7 @@ function createPlugin(host) {
   var models = ['DE1', 'DE1Plus', 'DE1Pro', 'DE1XL', 'DE1Cafe', 'DE1XXL', 'DE1XXXL'];
   var enabled = false, expectedSerial = '', boundModel = null, stopped = true, ready = false, hydrated = false, held = null;
   var generation = 0, activeKey = null, activeTitle = null, pending = null, waiting = null, retryQueued = false, lastRetry = 0, controlBusy = false;
-  var chain = Promise.resolve(), decisions = [], db = empty();
+  var chain = Promise.resolve(), decisions = [], db = empty(), readStops = [];
   var workflowCheck = null, workflowRevision = 0, recovering = false, recovery = null;
   var consentEpoch = 0, observed = null, consentedMode = null;
   var session = Date.now().toString(36) + '-' + Math.random().toString(36), revision = 0;
@@ -630,13 +660,42 @@ function createPlugin(host) {
   }
   function hold(reason) { held = reason; pending = null; note(reason); }
   function serialized(work) {
-    chain = chain.then(work).catch(function (error) { hold(String(error.message || error)); });
+    chain = chain.then(work).catch(function (error) { if (!error.cancelledRead) hold(String(error.message || error)); });
     return chain;
   }
-  async function get(path) {
-    var response = await fetch('http://localhost:8080/api/v1' + path, { method: 'GET' });
-    if (response.ok === false || response.status >= 400) throw new Error('read_failed:' + path.split('?')[0]);
-    return await response.json();
+  function cancelledRead() { var error = new Error('read_cancelled'); error.cancelledRead = true; return error; }
+  function retryDelay(ms) {
+    return new Promise(function (resolve, reject) {
+      function finish(error) {
+        clearTimeout(timer); readStops = readStops.filter(function (stop) { return stop !== cancel; });
+        if (error) reject(error); else resolve();
+      }
+      function cancel() { finish(cancelledRead()); }
+      var timer = setTimeout(function () { finish(stopped ? cancelledRead() : null); }, ms);
+      readStops.push(cancel);
+    });
+  }
+  function get(path) {
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      function finish(error, value) {
+        if (done) return;
+        done = true; clearTimeout(timer);
+        readStops = readStops.filter(function (stop) { return stop !== cancel; });
+        if (error) reject(error); else resolve(value);
+      }
+      function failed() { finish(new Error('read_failed:' + path.split('?')[0])); }
+      function cancel() { finish(cancelledRead()); }
+      var timer = setTimeout(failed, 5000);
+      readStops.push(cancel);
+      if (stopped) { cancel(); return; }
+      Promise.resolve().then(function () { if (!done) return fetch('http://localhost:8080/api/v1' + path, { method: 'GET' }); })
+        .then(function (response) {
+          if (done) return;
+          if (response.ok === false || response.status >= 400) throw new Error('unavailable');
+          return response.json();
+        }).then(function (value) { finish(null, value); }, failed);
+    });
   }
   function save(value) {
     if (stopped) return Promise.reject(new Error('unloaded'));
@@ -715,9 +774,22 @@ function createPlugin(host) {
     value.version = 2;
     return value;
   }
-  async function snapshot() {
+  async function readWithRetry(read) {
+    for (var attempt = 0; ; attempt++) {
+      try { return await read(); }
+      catch (error) {
+        if (attempt >= 2 || stopped || String(error.message).indexOf('read_failed:') !== 0) throw error;
+        note('read_retry', { attempt: attempt + 1, reason: error.message });
+        // Restart the whole observation: never combine old identity/profile reads with a later endpoint retry.
+        await retryDelay(500 * (attempt + 1));
+      }
+    }
+  }
+  function snapshot() { return readWithRetry(readSnapshot); }
+  async function readSnapshot() {
     var info = await get('/machine/info');
-    if (models.indexOf(info.model) < 0 || !info.serialNumber || String(info.serialNumber) === '0' || String(info.serialNumber) !== expectedSerial ||
+    if (!info || !info.model || !info.serialNumber || String(info.serialNumber) === '0') throw new Error('read_failed:/machine/info');
+    if (models.indexOf(info.model) < 0 || String(info.serialNumber) !== expectedSerial ||
         (boundModel !== null && info.model !== boundModel)) throw new Error('wrong_machine');
     boundModel = info.model;
     var workflow = await get('/workflow');
@@ -744,7 +816,7 @@ function createPlugin(host) {
     // Events invalidate cached knowledge; only the current REST workflow selects the profile.
     var rev = ++workflowRevision, authorize = ready && !held && !recovering;
     var check = (async function () {
-      var w = await get('/workflow');
+      var w = await readWithRetry(function () { return get('/workflow'); });
       if (stopped || rev !== workflowRevision) return null;
       return { changed: syncProfile({ key: key(w.profile), title: w.profile.title }), token: generation };
     })().catch(function (error) { if (!stopped && rev === workflowRevision) hold(String(error.message || error)); return null; });
@@ -765,6 +837,10 @@ function createPlugin(host) {
     if (!expectedSerial || expectedSerial === '0') throw new Error('expected_serial_required');
     if (db.pending !== null) throw new Error('unresolved_write_intent');
     var token = generation, s = await snapshot();
+    if (stopped || !enabled || held) return;
+    // The first valid observation may follow the initial workflow event; later changes still invalidate setup.
+    if (token !== generation && activeKey !== s.key) throw new Error('startup_context_changed');
+    token = generation;
     if (!s.safe) throw new Error('enable_only_while_idle');
     activeKey = s.key; activeTitle = s.title;
     var m = record(s);
@@ -781,7 +857,7 @@ function createPlugin(host) {
     if (m.overrides[manualKey(s.title)] !== undefined) await activate(token);
   }
   async function fenceHistory(m) {
-    var history = await get('/shots?limit=1&offset=0&order=desc');
+    var history = await readWithRetry(function () { return get('/shots?limit=1&offset=0&order=desc'); });
     var items = Array.isArray(history) ? history : history.items;
     if (!Array.isArray(items)) throw new Error('history_unavailable');
     if (items.length) m.highWater = Math.max(m.highWater, order(items[0].timestamp));
@@ -862,7 +938,7 @@ function createPlugin(host) {
   }
   async function inspect(id, token) {
     if (!alive(token)) return;
-    var full = await get('/shots?ids=' + encodeURIComponent(id) + '&order=desc');
+    var full = await readWithRetry(function () { return get('/shots?ids=' + encodeURIComponent(id) + '&order=desc'); });
     if (!Array.isArray(full) || full.length !== 1 || String(full[0].id) !== id) throw new Error('shot_unavailable');
     var shot = full[0], machine = shot.workflow && shot.workflow.machine;
     if (!machine || machine.provenanceStatus !== 'captured' || String(machine.serialNumber) !== expectedSerial || machine.model !== boundModel) {
@@ -970,7 +1046,10 @@ function createPlugin(host) {
         // control change that lands in the acknowledgement window is never reported as a successful start. The
         // acknowledged record is left exactly as written (there is no atomic rollback); a reload rebases a machine
         // that moved on, and an explicit retry reads the live value again.
-        var after = alive(token) ? await snapshot() : null, unconfirmed = null;
+        var after = null, unconfirmed = null;
+        if (alive(token)) {
+          try { after = await snapshot(); } catch (error) { if (!error.cancelledRead) throw error; }
+        }
         // The controller can be unloaded, or the workflow can move on and back, while that read is in flight: the
         // reading alone never proves the live value it returns is still this operator's explicit Automatic choice.
         if (!after || !alive(token) || after.key !== activeKey || after.key !== s.key) unconfirmed = 'stale_context';
@@ -990,31 +1069,101 @@ function createPlugin(host) {
       if (alive(token) && activeKey === s.key) await activate(token);
       code = pending || activeKey !== s.key ? 202 : 200;
       result = { saved: true, profile: s.title, mode: body.mode, waiting: code === 202 };
-    }).then(function () { return json(request, held ? 503 : code, held ? { error: held, uncertain: true } : result); })
+    }).then(function () {
+      if (!held && code === 200 && !result.saved) { code = 409; result = { error: 'stale_context' }; }
+      return json(request, held ? 503 : code, held ? { error: held, uncertain: true } : result);
+    })
+      .finally(function () { controlBusy = false; ui.changed(); });
+  }
+  function canRetryRead() {
+    return enabled && !stopped && hydrated && (String(held).indexOf('read_failed:') === 0 ||
+      ['enable_only_while_idle', 'startup_context_changed'].indexOf(held) >= 0) &&
+      db.pending === null && !waiting && !controlBusy && !recovering && !workflowCheck;
+  }
+  function canReviewCurrent() {
+    return enabled && !stopped && hydrated && db.pending === null &&
+      ['external_change_detected', 'calibration_value_review_required'].indexOf(held) >= 0;
+  }
+  function resumeRequest(request, body) {
+    var accept = body.action === 'accept_current', reviewed = recovery;
+    if (accept && (body.confirmCurrent !== true || !grid(body.value))) return json(request, 400, { error: 'explicit_current_value_confirmation_required' });
+    if ((accept ? !canReviewCurrent() : !canRetryRead()) || controlBusy || waiting || recovering || workflowCheck) {
+      return json(request, 409, { error: 'recovery_unavailable' });
+    }
+    if (accept ? !reviewed || !reviewed.available || reviewed.action !== 'accept_current' || body.context !== reviewContext() ||
+        body.context !== reviewed.context || body.profileKey !== reviewed.profileKey || body.value !== reviewed.value
+      : body.context !== context() || body.profileKey !== activeKey) return json(request, 409, { error: 'stale_context' });
+    var token = generation, paused = held, selected = activeKey, code = 409, result = { error: 'recovery_context_changed' };
+    controlBusy = true;
+    return serialized(async function () {
+      try {
+        await settleWorkflow();
+        var s = await snapshot();
+        function matches(seen) {
+          var m = record(seen), mode = m && m.overrides[manualKey(seen.title)] !== undefined ? 'manual' : 'auto';
+          return enabled && !stopped && hydrated && generation === token && held === paused && db.pending === null &&
+            seen.safe && seen.serial === expectedSerial && seen.key === s.key && seen.value === s.value &&
+            (selected === null || activeKey === selected && seen.key === selected) &&
+            (!accept || body.context === reviewContext() && seen.value === reviewed.value && mode === reviewed.mode);
+        }
+        if (!matches(s)) return;
+        var current = record(s), manual = current && current.overrides[manualKey(s.title)];
+        if (!accept && current && (current.expected !== s.value || manual !== undefined && manual !== s.value)) {
+          syncProfile(s); hold('calibration_value_review_required');
+          result = { error: 'calibration_value_review_required' }; return;
+        }
+        var prepared = JSON.parse(JSON.stringify(db)), m = prepared.machines['s:' + s.serial];
+        if (!m) m = prepared.machines['s:' + s.serial] = { baseline: s.value, expected: s.value, highWater: -1,
+          consumed: [], programs: {}, overrides: {}, manual: {} };
+        await fenceHistory(m);
+        m.recoveryCutoff = Math.max(typeof m.recoveryCutoff === 'number' ? m.recoveryCutoff : -Infinity, Date.now());
+        if (!matches(await snapshot())) return;
+        if (accept) {
+          prepared.lastRecovery = { authority: 'operator_accepted_current', serial: s.serial, profileKey: s.key,
+            mode: reviewed.mode, value: s.value, previousExpected: m.expected, calibrationCommandSent: false, at: new Date().toISOString() };
+          m.expected = s.value;
+          if (reviewed.mode === 'manual') { m.overrides[manualKey(s.title)] = s.value; m.manual[manualKey(s.title)] = s.value; }
+          else m.programs[s.key] = { target: s.value, applied: s.value };
+        }
+        await save(prepared); db = prepared;
+        var after = await snapshot();
+        if (!matches(after)) {
+          if (!stopped && generation === token && after.key === s.key && after.value !== s.value) hold('calibration_value_review_required');
+          return;
+        }
+        pending = null; recovery = null; activeKey = s.key; activeTitle = s.title; ready = true; held = null; generation++;
+        note(accept ? 'recovered_' + reviewed.mode : 'reads_resumed', { profile: s.title, value: s.value, calibrationCommandSent: false });
+        code = 200; result = { saved: true, profile: s.title, mode: accept ? reviewed.mode : manual === undefined ? 'auto' : 'manual',
+          value: s.value, calibrationCommandSent: false };
+      } catch (error) {
+        if (!error.cancelledRead) { code = 503; result = { error: String(error.message || error), uncertain: true }; }
+        throw error;
+      }
+    }).then(function () { return json(request, code, result); })
       .finally(function () { controlBusy = false; ui.changed(); });
   }
   async function reviewRecovery(request) {
     recovery = null;
-    if (enabled && !stopped && hydrated && held && db.pending) {
+    if (enabled && !stopped && hydrated && held && (db.pending || canReviewCurrent())) {
       try {
         await settleWorkflow();
         var s = await snapshot(); syncProfile(s);
         var intent = db.pending, m = record(s), manual = m && m.overrides ? m.overrides[manualKey(s.title)] : undefined;
         var mode = manual === undefined ? 'auto' : 'manual';
         // A differing read-back is no longer a blocking reason: the explicit reload request accepts it.
-        var reason = !validIntent(intent) ? 'invalid_saved_state'
+        var reason = intent && !validIntent(intent) || !m ? 'invalid_saved_state'
           : recovering || controlBusy || waiting ? 'recovery_busy'
-          : intent.serial !== s.serial || (intent.model && intent.model !== s.model) ? 'wrong_machine'
+          : intent && (intent.serial !== s.serial || (intent.model && intent.model !== s.model)) ? 'wrong_machine'
           : !s.safe ? 'machine_busy'
-          : intent.key !== s.key ? 'recovery_profile_mismatch' : null;
+          : intent && intent.key !== s.key ? 'recovery_profile_mismatch' : null;
         // A review is mode-bound: a profile mode change ends the earlier confirmation, even when nothing
         // else in the observed machine state moved and even if the change came from a partial recovery.
         if (consentedMode !== null && consentedMode !== mode) consentEpoch++;
         consentedMode = mode;
-        recovery = { available: !reason, reason: reason, action: 'reload_current', context: reviewContext(), profileKey: s.key, profileTitle: s.title,
-          serial: s.serial, model: s.model, value: s.value, command: intent.command, intent: intentId(intent),
+        recovery = { available: !reason, reason: reason, action: intent ? 'reload_current' : 'accept_current', context: reviewContext(), profileKey: s.key, profileTitle: s.title,
+          serial: s.serial, model: s.model, value: s.value, command: intent ? intent.command : null, intent: intent ? intentId(intent) : null,
           mode: mode,
-          requiresSettledConfirmation: true };
+          requiresSettledConfirmation: !!intent };
       } catch (error) {
         var code = String(error.message || error); consentEpoch++; ui.changed(code);
         recovery = { available: false, reason: code };
@@ -1026,6 +1175,7 @@ function createPlugin(host) {
     if (request.method !== 'POST') return json(request, 405, { error: 'post_required' });
     var body;
     try { body = typeof request.body === 'string' ? JSON.parse(request.body) : request.body; } catch (error) { return json(request, 400, { error: 'invalid_request' }); }
+    if (body && ['retry_read', 'accept_current'].indexOf(body.action) >= 0) return resumeRequest(request, body);
     if (!body || body.confirmSettled !== true || !grid(body.value)) return json(request, 400, { error: 'explicit_recovery_confirmation_required' });
     // Only an explicit discriminator may accept a read-back that differs from the paused command.
     var reload = body.action === 'reload_current';
@@ -1114,7 +1264,7 @@ function createPlugin(host) {
     var m = db.machines['s:' + expectedSerial], manual = m && m.overrides ? m.overrides[manualKey(activeTitle)] : undefined;
     var remembered = m && m.manual ? m.manual[manualKey(activeTitle)] : undefined;
     return { plugin: { id: ID, version: VERSION }, enabled: enabled, ready: ready, stopped: stopped,
-      canSetMode: canSetMode(), context: context(),
+      canSetMode: canSetMode(), canRetryRead: canRetryRead(), context: context(),
       profile: activeKey ? { key: activeKey, title: activeTitle, mode: manual === undefined ? 'auto' : 'manual',
         manualValue: manual === undefined ? null : manual, rememberedManual: remembered === undefined ? null : remembered } : null,
       calibrationWritesAllowed: enabled && ready && !stopped && !held, expectedSerial: expectedSerial,
@@ -1126,6 +1276,7 @@ function createPlugin(host) {
   function stop() {
     ui.stop();
     stopped = true; ready = false; generation++; pending = null;
+    readStops.slice().forEach(function (cancel) { cancel(); });
     if (waiting) { clearTimeout(waiting.timer); var reject = waiting.reject; waiting = null; reject(new Error('unloaded')); }
   }
   return {
@@ -1168,7 +1319,7 @@ function createPlugin(host) {
     __httpRequestHandler: function (request) {
       if (request.endpoint === 'mode') return modeRequest(request);
       if (request.endpoint === 'recover') return recoverRequest(request);
-      if (request.endpoint === 'view' && (!request.method || request.method === 'GET') && held && db.pending) return reviewRecovery(request);
+      if (request.endpoint === 'view' && (!request.method || request.method === 'GET') && held && (db.pending || canReviewCurrent())) return reviewRecovery(request);
       var display = ui.handle(request);
       if (display) return display;
       return { requestId: request.requestId, status: request.endpoint === 'status' ? 200 : 404,

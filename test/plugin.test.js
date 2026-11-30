@@ -63,13 +63,29 @@ function controlledClock(start = Date.parse('2026-11-26T12:00:00.000Z')) {
   return clock;
 }
 
+function controlledTimers(clock) {
+  const jobs = new Map(); let next = 0;
+  return {
+    setTimeout(fn, delay) { const id = ++next; jobs.set(id, { fn, at: clock.now + delay }); return id; },
+    clearTimeout(id) { jobs.delete(id); },
+    get size() { return jobs.size; },
+    async next() {
+      await new Promise(resolve => setImmediate(resolve));
+      const job = [...jobs].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!job) return false;
+      jobs.delete(job[0]); clock.tick(Math.max(0, job[1].at - clock.now)); job[1].fn();
+      await new Promise(resolve => setImmediate(resolve)); return true;
+    },
+  };
+}
+
 function harness(options = {}) {
   const calls = [], writes = [], posts = [];
   let plugin, stored = options.saved;
   const h = { current: 1.13, state: 'idle', workflow: { profile: structuredClone(profile) },
     machine: { model: 'DE1Pro', serialNumber: serial }, shots: options.shots || [shot()],
     history: [{ timestamp: '2026-11-26T12:00:00.000000' }], calls, writes, posts,
-    failStorage: false, failStorageAt: null, storageAttempts: 0, failPost: false, wrongReadback: false, hook: null, ackHook: null,
+    failStorage: false, failStorageAt: null, storageAttempts: 0, failPost: false, wrongReadback: false, hook: null, ackHook: null, response: null,
     status: () => JSON.parse(plugin.__httpRequestHandler({ endpoint: 'status' }).body),
     stored: () => structuredClone(stored),
     async mode(mode, value, extra = {}) {
@@ -106,11 +122,13 @@ function harness(options = {}) {
   } };
   plugin = vm.runInNewContext((options.seam ? instrumented(payload.plugin) : payload.plugin) + '\ncreatePlugin', {
     ...(options.clock ? { Date: options.clock.Date } : {}),
-    setTimeout: (fn, delay) => setTimeout(fn, options.ack === false || options.ackAt ? 5 : delay), clearTimeout,
+    setTimeout: options.timers ? options.timers.setTimeout : (fn, delay) => setTimeout(fn, options.ack === false || options.ackAt ? 5 : delay),
+    clearTimeout: options.timers ? options.timers.clearTimeout : clearTimeout,
     fetch: async (url, init = {}) => {
       calls.push({ url, method: init.method });
       const u = new URL(url);
       if (h.hook) await h.hook(u, init, h);
+      if (h.response) { const answer = await h.response(u, init, h); if (answer) return answer; }
       let body;
       if (u.pathname === '/api/v1/machine/info') body = h.machine;
       else if (u.pathname === '/api/v1/workflow') body = h.workflow;
@@ -132,6 +150,365 @@ function harness(options = {}) {
   h.plugin = plugin;
   return h;
 }
+
+test('a temporary machine/info startup failure retries and becomes ready without restarting or writing calibration', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let failed = false;
+  h.response = u => {
+    if (u.pathname.endsWith('/machine/info') && !failed) {
+      failed = true; return { ok: false, status: 503, json: async () => ({}) };
+    }
+  };
+  try {
+    const start = h.start();
+    await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 5 && timers.size; i++) await timers.next();
+    await start;
+    assert.equal(failed, true);
+    assert.equal(h.status().held, null);
+    assert.equal(h.status().ready, true);
+    assert.equal(h.posts.length, 0);
+    assert.equal(h.status().unresolvedIntent, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('temporarily empty machine/info is retried, but a positively different machine is never accepted', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let missing = true;
+  h.response = u => {
+    if (u.pathname.endsWith('/machine/info') && missing) {
+      missing = false; return { ok: true, status: 200, json: async () => ({}) };
+    }
+  };
+  try {
+    const start = h.start();
+    await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 5 && timers.size; i++) await timers.next();
+    await start;
+    assert.equal(h.status().ready, true);
+    assert.equal(h.status().held, null);
+    assert.equal(h.posts.length, 0);
+  } finally { h.plugin.onUnload(); }
+  const other = harness(); other.machine.serialNumber = 'another-de1';
+  try {
+    await other.start();
+    assert.equal(other.status().held, 'wrong_machine');
+    assert.equal(other.posts.length, 0);
+    assert.equal(other.calls.filter(c => c.url?.endsWith('/machine/info')).length, 1);
+  } finally { other.plugin.onUnload(); }
+});
+
+test('unresponsive reads have a deadline and bounded attempts instead of blocking startup forever', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let attempts = 0, finished = false;
+  h.response = u => {
+    if (u.pathname.endsWith('/machine/info')) { attempts++; return new Promise(() => {}); }
+  };
+  try {
+    const start = h.start().then(() => { finished = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    assert.equal(finished, true, 'a never-resolving GET must not leave startup waiting forever');
+    await start;
+    assert.equal(attempts, 3);
+    assert.equal(h.status().held, 'read_failed:/machine/info');
+    assert.equal(h.posts.length, 0);
+    assert.equal(timers.size, 0);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('after read retries run out, an explicit connection retry resumes without restart, data deletion or calibration commands', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  h.response = u => u.pathname.endsWith('/machine/info') ? { ok: false, status: 503, json: async () => ({}) } : null;
+  try {
+    const start = h.start();
+    await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    await start;
+    assert.equal(h.status().held, 'read_failed:/machine/info');
+    h.response = null;
+    const before = h.status(); await h.view();
+    assert.equal(h.status().held, before.held, 'polling remains observational');
+    const body = { action: 'retry_read', context: before.context, profileKey: before.profile?.key ?? null };
+    const result = await h.recover(body);
+    assert.equal(result.status, 200);
+    assert.equal(JSON.parse(result.body).calibrationCommandSent, false);
+    assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+    assert.equal(h.posts.length, 0);
+    assert.equal((await h.recover(body)).status, 409, 'an old retry cannot rearm a healthy controller');
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const mode of ['manual', 'auto']) test(`an outside edit can be explicitly accepted in ${mode} without an unresolved write, data reset or profile workaround`, async () => {
+  const clock = controlledClock(), seed = harness({ clock });
+  let h;
+  try {
+    await seed.start(); await seed.mode('manual', 2);
+    const other = { ...profile, title: 'D-Flow' };
+    await seed.select(other); await seed.mode('manual', 1);
+    await seed.select(profile);
+    if (mode === 'auto') await seed.mode('auto');
+    const saved = seed.stored(); seed.plugin.onUnload();
+    h = harness({ saved, clock }); h.current = mode === 'manual' ? 1 : 2;
+    await h.start();
+    if (mode === 'auto') { h.current = 1; await h.mode('manual', 2); }
+    assert.equal(h.status().held, 'external_change_detected');
+    assert.equal(h.status().unresolvedIntent, null);
+    const before = h.stored(), review = (await h.view()).recovery;
+    assert.equal(review?.available, true, 'recovery is not limited to saved write intents');
+    assert.equal(review.action, 'accept_current');
+    const body = { action: 'accept_current', confirmCurrent: true, context: review.context, profileKey: review.profileKey, value: review.value };
+    assert.equal((await h.recover({ ...body, confirmCurrent: false })).status, 400);
+    assert.equal((await h.recover({ ...body, value: .9 })).status, 409);
+    assert.deepEqual(h.stored(), before, 'an unconfirmed/stale request changes nothing');
+    clock.tick(5000);
+    const result = await h.recover(body);
+    assert.equal(result.status, 200); assert.equal(JSON.parse(result.body).calibrationCommandSent, false);
+    assert.equal(h.status().held, null); assert.equal(h.status().ready, true); assert.equal(h.status().profile.mode, mode);
+    assert.equal(h.status().profile.rememberedManual, mode === 'manual' ? 1 : 2);
+    assert.equal(h.status().machines['s:' + serial].overrides['t:D-Flow'], 1);
+    assert.equal(h.posts.length, 0, 'accepting the machine value never writes to the machine');
+    const restart = harness({ saved: h.stored(), clock }); restart.current = 1;
+    try { await restart.start(); assert.equal(restart.status().held, null); assert.equal(restart.posts.length, 0); }
+    finally { restart.plugin.onUnload(); }
+    if (mode === 'auto') {
+      h.shots = [shot('late-before-resume', 1.45, 1), shot('new', 1.45, 6)];
+      await h.store('late-before-resume'); assert.equal(h.posts.length, 0, 'late old shots cannot replay learning');
+      clock.tick(20000); await h.store(); assert.equal(h.posts.length, 1, 'new usable shots can learn after recovery');
+    }
+  } finally { seed.plugin.onUnload(); h?.plugin.onUnload(); }
+});
+
+test('a profile change during a pre-command read retry never strands a durable request without recovery', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let failed = false;
+  h.response = u => {
+    if (!failed && h.stored()?.pending && u.pathname.endsWith('/machine/info')) {
+      failed = true; return { ok: false, status: 503, json: async () => ({}) };
+    }
+  };
+  try {
+    await h.start();
+    const change = h.mode('manual', 2);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(failed, true);
+    const switching = h.select({ ...profile, title: 'Changed during retry' });
+    await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    await change; await switching;
+    assert.equal(h.posts.length, 0);
+    const s = h.status();
+    assert.ok(!s.unresolvedIntent || s.held, 'a retained intent must remain reviewable, not stuck in Checking forever');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('unload cancels a scheduled read before fetch starts and releases its deadline', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock);
+  let h;
+  const controlled = { ...timers, setTimeout(fn, delay) {
+    const id = timers.setTimeout(fn, delay);
+    if (delay === 5000) queueMicrotask(() => h.plugin.onUnload());
+    return id;
+  } };
+  h = harness({ clock, timers: controlled });
+  try {
+    await h.start();
+    assert.equal(h.calls.filter(c => c.url).length, 0, 'a cancelled read must not start a late network request');
+    assert.equal(timers.size, 0); assert.equal(h.posts.length, 0);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('temporary history read failure during setup retries without resetting the ledger', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let failed = false;
+  h.response = u => {
+    if (u.pathname.endsWith('/shots') && !failed) {
+      failed = true; return { ok: false, status: 503, json: async () => ({}) };
+    }
+  };
+  try {
+    const start = h.start(); await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    await start;
+    assert.equal(failed, true); assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+    assert.equal(h.posts.length, 0);
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const endpoint of ['workflow', 'machine/info']) test(`a temporary ${endpoint} read failure on a profile event retries instead of permanently pausing`, async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let failed = false;
+  try {
+    await h.start();
+    h.response = u => {
+      if (u.pathname.endsWith('/' + endpoint) && !failed) { failed = true; return { ok: false, status: 503, json: async () => ({}) }; }
+    };
+    const selecting = h.select({ ...profile, title: 'Other after connection recovers' });
+    await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    await selecting;
+    assert.equal(h.status().held, null); assert.equal(h.status().ready, true);
+    assert.equal(h.status().profile.title, 'Other after connection recovers');
+    assert.equal(h.posts.length, 0);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('a temporary new-shot read failure retries the read and never duplicates calibration', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let failed = false;
+  try {
+    await h.start();
+    h.response = u => {
+      if (u.pathname.endsWith('/shots') && u.searchParams.has('ids') && !failed) {
+        failed = true; return { ok: false, status: 503, json: async () => ({}) };
+      }
+    };
+    const learning = h.store(); await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    await learning;
+    assert.equal(h.status().held, null); assert.equal(h.posts.length, 1); assert.equal(h.current, 1.45);
+    await h.store(); assert.equal(h.posts.length, 1);
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const phase of ['before-command', 'after-command']) test(`temporary read failure ${phase} does not resend or lose a valid Manual change`, async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let failed = false;
+  try {
+    await h.start();
+    h.response = u => {
+      if (!failed && u.pathname.endsWith('/machine/info') && h.stored()?.pending &&
+          (phase === 'before-command' ? h.posts.length === 0 : h.posts.length === 1)) {
+        failed = true; return { ok: false, status: 503, json: async () => ({}) };
+      }
+    };
+    const setting = h.mode('manual', 2); await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    const result = await setting;
+    assert.equal(failed, true); assert.equal(result.status, 200);
+    assert.equal(h.status().held, null); assert.equal(h.status().unresolvedIntent, null);
+    assert.equal(h.posts.length, 1); assert.equal(h.current, 2);
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const change of ['value', 'profile', 'machine', 'model', 'busy', 'unload']) test(`outside-value consent is rejected after ${change} changes`, async () => {
+  const seed = harness(); let h;
+  try {
+    await seed.start(); await seed.mode('manual', 2);
+    h = harness({ saved: seed.stored() }); h.current = 1; await h.start();
+    const review = (await h.view()).recovery, before = h.stored();
+    const body = { action: 'accept_current', confirmCurrent: true, context: review.context, profileKey: review.profileKey, value: review.value };
+    if (change === 'value') h.current = 1.1;
+    if (change === 'profile') await h.select({ ...profile, title: 'Another profile' });
+    if (change === 'machine') h.machine.serialNumber = 'another-de1';
+    if (change === 'model') h.machine.model = 'Bengle';
+    if (change === 'busy') h.state = 'espresso';
+    if (change === 'unload') h.plugin.onUnload();
+    const result = await h.recover(body);
+    assert.ok(result.status >= 400); assert.equal(h.posts.length, 0);
+    assert.deepEqual(h.stored(), before);
+  } finally { seed.plugin.onUnload(); h?.plugin.onUnload(); }
+});
+
+test('new recovery actions cannot bypass a real unresolved calibration request', async () => {
+  const { h } = await legacyVerificationHold();
+  try {
+    const view = await h.view(), before = h.stored(), s = h.status();
+    assert.equal(view.recovery.action, 'reload_current');
+    for (const action of ['retry_read', 'accept_current']) {
+      const result = await h.recover({ action, confirmCurrent: true, context: view.recovery.context,
+        profileKey: s.profile.key, value: view.recovery.value });
+      assert.equal(result.status, 409); assert.deepEqual(h.stored(), before); assert.equal(h.posts.length, 0);
+    }
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const failure of ['write', 'ack']) test(`accept-current ${failure} failure claims no resume and preserves a readable saved state`, async () => {
+  const seed = harness(); let h;
+  try {
+    await seed.start(); await seed.mode('manual', 2);
+    h = harness({ saved: seed.stored(), ...(failure === 'ack' ? { ackAt: 1 } : {}) }); h.current = 1; await h.start();
+    const review = (await h.view()).recovery;
+    if (failure === 'write') h.failStorage = true;
+    const result = await h.recover({ action: 'accept_current', confirmCurrent: true, context: review.context,
+      profileKey: review.profileKey, value: review.value });
+    assert.equal(result.status, 503); assert.equal(JSON.parse(result.body).saved, undefined);
+    assert.notEqual(h.status().held, null); assert.equal(h.status().ready, false); assert.equal(h.posts.length, 0);
+    if (failure === 'write') assert.equal(h.stored().machines['s:' + serial].overrides['t:Trial'], 2);
+    else {
+      const restarted = harness({ saved: h.stored() }); restarted.current = 1;
+      try { await restarted.start(); assert.equal(restarted.status().held, null); assert.equal(restarted.posts.length, 0); }
+      finally { restarted.plugin.onUnload(); }
+    }
+  } finally { seed.plugin.onUnload(); h?.plugin.onUnload(); }
+});
+
+test('a value change during accept-current acknowledgement requires a fresh review, not a false success or reset', async () => {
+  const seed = harness(); let h;
+  try {
+    await seed.start(); await seed.mode('manual', 2);
+    h = harness({ saved: seed.stored() }); h.current = 1; await h.start();
+    const review = (await h.view()).recovery;
+    const body = { action: 'accept_current', confirmCurrent: true, context: review.context, profileKey: review.profileKey, value: review.value };
+    h.ackHook = () => { h.current = 1.1; h.ackHook = null; };
+    assert.equal((await h.recover(body)).status, 409);
+    assert.notEqual(h.status().held, null); assert.equal(h.posts.length, 0);
+    const fresh = (await h.view()).recovery;
+    assert.equal(fresh.available, true); assert.equal(fresh.value, 1.1);
+    assert.equal((await h.recover(body)).status, 409);
+    assert.equal((await h.recover({ ...body, context: fresh.context, value: fresh.value })).status, 200);
+    assert.equal(h.status().held, null); assert.equal(h.posts.length, 0);
+  } finally { seed.plugin.onUnload(); h?.plugin.onUnload(); }
+});
+
+test('exhausted post-command reads retain real write recovery and never permit a read-only bypass', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  try {
+    await h.start();
+    h.response = u => h.posts.length && u.pathname.endsWith('/machine/info') ? { ok: false, status: 503, json: async () => ({}) } : null;
+    const setting = h.mode('manual', 2); await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    assert.equal((await setting).status, 503);
+    assert.equal(h.posts.length, 1); assert.ok(h.status().unresolvedIntent); assert.equal(h.status().canRetryRead, false);
+    h.response = null;
+    const r = (await h.view()).recovery;
+    assert.equal(r.action, 'reload_current'); assert.equal(r.requiresSettledConfirmation, true);
+    for (const action of ['retry_read', 'accept_current']) assert.equal((await h.recover({ action, confirmCurrent: true,
+      context: r.context, profileKey: r.profileKey, value: r.value })).status, 409);
+    assert.equal((await h.recover({ ...recoveryBody(r), action: 'reload_current' })).status, 200);
+    assert.equal(h.status().held, null); assert.equal(h.posts.length, 1);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('startup can recover a temporary read while the initial workflow event arrives', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  let failed = false;
+  h.response = u => {
+    if (!failed && u.pathname.endsWith('/machine/info')) { failed = true; return { ok: false, status: 503, json: async () => ({}) }; }
+  };
+  try {
+    const start = h.start(); await new Promise(resolve => setImmediate(resolve));
+    await h.event('workflowUpdated', h.workflow);
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    await start;
+    assert.equal(h.status().held, null); assert.equal(h.status().ready, true);
+    assert.equal(h.posts.length, 0);
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const setup of ['busy', 'profile-changed']) test(`Check again can resume after ${setup} setup without a reinstall or calibration write`, async () => {
+  const h = harness();
+  try {
+    if (setup === 'busy') h.state = 'espresso';
+    else h.ackHook = () => { h.ackHook = null; h.select({ ...profile, title: 'Profile selected during setup' }); };
+    await h.start();
+    assert.equal(h.status().held, setup === 'busy' ? 'enable_only_while_idle' : 'startup_context_changed');
+    h.state = 'idle'; const s = h.status();
+    const result = await h.recover({ action: 'retry_read', context: s.context, profileKey: s.profile?.key ?? null });
+    assert.equal(result.status, 200); assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+    assert.equal(h.posts.length, 0);
+  } finally { h.plugin.onUnload(); }
+});
 
 // Request accounting for the controller's own work: the four snapshot endpoints are what an activation or an
 // application evaluates. A caller's profile read, a history fence and shot inspection are not part of that count.
