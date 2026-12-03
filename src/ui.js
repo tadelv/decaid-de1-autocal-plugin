@@ -36,7 +36,8 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       no_write_needed: 'The value is close enough; no change was needed.', new_target: 'A new value was estimated from the last shot.',
       no_fit: 'Not enough usable shot data to suggest a new value.', manual_shot_ignored: 'Manual mode kept your chosen value.',
       profile_mode_saved: 'Your choice was saved for this profile.', deferred_busy: 'Waiting until the machine is idle.',
-      old_or_duplicate_shot: 'An already processed shot was ignored.', wrong_shot_machine: 'The shot did not identify the selected machine.'
+      old_or_duplicate_shot: 'An already processed shot was ignored.', wrong_shot_machine: 'The shot did not identify the selected machine.',
+      shot_skipped_while_paused: 'A shot arrived while calibration was paused; it was not evaluated or learned.'
     };
     return typeof messages[reason] === 'string' ? messages[reason] : reason ? 'See the support code for more information.' : 'No recent update.';
   }
@@ -49,14 +50,14 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
   }
   function recoveryMessage(r) {
     if (!r) return '';
-    if (r.available) return (r.action === 'accept_current' ? 'The machine now reads ' + fixed(r.value) + '. '
+    if (r.available) return (r.profileChanged ? 'The paused change was for a different profile; only the profile shown here is kept. ' : '') +
+      (r.action === 'accept_current' ? 'The machine now reads ' + fixed(r.value) + '. '
       : 'Paused request ' + fixed(r.command) + '; the machine now reads ' + fixed(r.value) + '. ') +
       (r.mode === 'manual' ? 'This keeps the profile in Manual and saves the current value as its manual value.'
         : 'This keeps the profile in Automatic and uses the current value as its new starting value.') +
       (r.action === 'accept_current' ? ' Confirm this machine and value to resume; no calibration command is sent.'
         : ' Confirm only after checking that the previous change has finished; no calibration command is sent.');
-    var messages = { recovery_profile_mismatch: 'Select the profile of the paused change, then tap Check again.',
-      machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
+    var messages = { machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
       wrong_machine: 'Connect the selected DE1 before reviewing recovery.' };
     return typeof messages[r.reason] === 'string' ? messages[r.reason] : 'Recovery is not available. Check the machine connection and support code; do not reset saved state.';
   }
@@ -65,6 +66,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     var fitted = decisions.find(function (d) { return d.reason === 'new_target' && d.fit && d.fit.fitted; });
     var applied = decisions.find(function (d) { return d.reason === 'applied_verified'; });
     var profile = s.profile || null, manual = profile && profile.mode === 'manual';
+    var skipped = s.shotsSkippedWhilePaused || { active: !!s.held, count: 0, lastShotId: null, lastAt: null };
     var remembered = profile && typeof profile.rememberedManual === 'number' ? profile.rememberedManual : null;
     var mode = s.held ? 'Calibration paused' : s.stopped ? 'Calibration stopped' : !s.enabled ? 'Calibration is off'
       : !s.ready ? 'Connecting to your machine…' : s.unresolvedIntent ? 'Checking the last change…'
@@ -86,9 +88,13 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     var notice = unavailable ? (unavailable === 'target_not_configured' ? 'Enter your DE1 serial number in the plugin settings first.'
       : unavailable === 'wrong_machine' || unavailable === 'machine_changed' ? 'Connect the DE1 selected in the plugin settings, then tap Check again.'
       : 'Cannot read the selected DE1. Check its connection, then tap Check again.')
-      : s.held ? pauseMessage(s.held) : outside ? 'The value on your machine was changed outside this plugin.' : '';
+      : s.held ? pauseMessage(s.held) + (skipped.count
+        ? ' Shots are not being evaluated while calibration is paused; ' + skipped.count + ' shot' + (skipped.count === 1 ? ' has' : 's have') + ' been skipped.'
+        : ' Shots are not being evaluated while calibration is paused.')
+      : outside ? 'The value on your machine was changed outside this plugin.' : '';
     return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, controlsHelp: help, notice: notice,
       recovery: s.recovery || null, recoveryText: recoveryMessage(s.recovery), verificationFailure: s.verificationFailure || null,
+      shotsSkipped: skipped,
       profile: profile, context: s.context || null, canRetryRead: s.canRetryRead === true,
       canSetMode: s.canSetMode === true && !unavailable && number(value),
       automatic: !!s.enabled && !!s.ready && !s.stopped && !s.held && !manual,
@@ -107,7 +113,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     }
     try {
       var m = model();
-      var signature = JSON.stringify([m.value, m.error, m.mode, m.lastTarget, m.lastApplied, m.profile, m.canSetMode]);
+      var signature = JSON.stringify([m.value, m.error, m.mode, m.lastTarget, m.lastApplied, m.profile, m.canSetMode, m.shotsSkipped]);
       if (signature === pushed) return;
       pushed = signature; host.emit('changed', { what: 'skin' });
     } catch (error) { /* A missing display/push capability must never stop calibration. */ }
@@ -218,7 +224,8 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
         : 'I checked this machine and value, and the previous change has finished.');
       text('recovery-values', next && typeof next.mode === 'string'
         ? 'Mode: ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') +
-          (accept ? '' : ' · paused request ' + multiplier(next.command)) + ' · current machine value ' + multiplier(next.value) : '');
+          (accept ? '' : ' · paused request ' + multiplier(next.command)) + ' · current machine value ' + multiplier(next.value) +
+          (next.profileChanged ? ' · paused change was for another profile' : '') : '');
       text('recover', next && typeof next.value === 'number' && typeof next.mode === 'string'
         ? accept ? 'Use ' + multiplier(next.value) + ' and resume'
           : 'Keep ' + multiplier(next.value) + ' in ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') : 'Keep current value');

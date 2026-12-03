@@ -13,11 +13,12 @@ function runtime(saved) {
   let plugin, stored = saved;
   const posts = [], writes = [];
   const h = { current: 1, state: 'idle', infoUnavailable: false, workflow: { profile: structuredClone(filter) }, machine: { model: 'DE1Pro', serialNumber: serial },
-    history: [{ timestamp: '2026-11-26T12:00:00.000000' }], posts, writes, stored: () => structuredClone(stored) };
+    history: [{ timestamp: '2026-11-26T12:00:00.000000' }], posts, writes, hook: null, stored: () => structuredClone(stored) };
   plugin = vm.runInNewContext(payload.plugin + '\ncreatePlugin', {
     setTimeout, clearTimeout,
     fetch: async (url, init = {}) => {
       const path = new URL(url).pathname;
+      if (h.hook) await h.hook(path, init);
       if (path === '/api/v1/machine/info' && h.infoUnavailable) return { ok: false, status: 503, json: async () => ({}) };
       let body;
       if (path === '/api/v1/machine/info') body = h.machine;
@@ -197,4 +198,61 @@ test('a stale page request without the reload discriminator cannot accept the di
   assert.equal(response.status, 409);
   assert.deepEqual(h.stored(), before); assert.equal(h.posts.length, 0);
   assert.ok(h.status().held); assert.ok(h.status().unresolvedIntent);
+});
+
+// Issue #8 through the compiled controller and the actual generated page: profile A's write is accepted, the
+// operator switches to profile B while the plugin is verifying it, and the pause must stay reviewable instead of
+// becoming a permanent dead end. Nothing here resumes automatically or resends A's command.
+test('the generated page resolves a profile switch during verification with an explicit cross-profile reload', async () => {
+  const h = runtime(null);
+  try {
+    h.current = 1; await h.start();
+    const filterKey = h.status().profile.key;
+    let switched = false, later = null;
+    h.hook = (path, init) => {
+      if (switched || !init || init.method !== 'POST') return;
+      switched = true;
+      h.workflow = { profile: structuredClone(dflow) };
+      later = h.event('workflowUpdated'); // never awaited inside the fetch: the accepted POST still resolves
+    };
+    await h.mode('manual', 2);
+    await later;
+    assert.equal(h.posts.length, 1, 'ISSUE8_PAGE_ZERO_RECOVERY_POSTS: A\'s accepted command is sent once');
+    assert.equal(h.current, 2);
+    const held = h.status();
+    assert.equal(held.held, 'write_verification_failed');
+    assert.equal(held.profile.title, dflow.title, 'the active profile is B');
+    assert.equal(held.unresolvedIntent.key, filterKey, 'A still owns the paused intent');
+    const review = JSON.parse((await h.plugin.__httpRequestHandler({ endpoint: 'view', method: 'GET' })).body).recovery;
+    assert.equal(review.available, true, 'ISSUE8_PAGE_CROSS_PROFILE_AVAILABLE: the paused plugin is not a dead end');
+    assert.equal(review.profileChanged, true);
+    assert.equal(review.profileKey, held.profile.key);
+    assert.equal(review.command, 2); assert.equal(review.value, 2); assert.equal(review.mode, 'auto');
+    const page = open(h); await new Promise(resolve => setImmediate(resolve));
+    const e = page.elements;
+    assert.equal(e['recovery-panel'].hidden, false, 'ISSUE8_PAGE_CROSS_PROFILE_AVAILABLE');
+    assert.match(e['recovery-summary'].textContent, /D-Flow/);
+    assert.match(e['recovery-values'].textContent, /Mode: Automatic/);
+    assert.match(e['recovery-values'].textContent, /paused change was for another profile/,
+      'ISSUE8_PAGE_CROSS_PROFILE_PROVENANCE: the page names the differing profile');
+    assert.match(e.message.textContent, /Shots are not being evaluated while calibration is paused/,
+      'ISSUE8_PAGE_SHOT_SKIP_VISIBLE: the pause says shots are being skipped');
+    assert.equal(e.recover.textContent, 'Keep ×2.000 in Automatic');
+    e['recovery-confirm'].checked = true; e['recovery-confirm'].listeners.change();
+    await e.recover.listeners.click();
+    assert.equal(page.recoveries.length, 1);
+    assert.equal(page.recoveries[0].action, 'reload_current');
+    assert.equal(page.recoveries[0].profileKey, review.profileKey);
+    assert.equal(page.recoveries[0].confirmSettled, true);
+    assert.equal(h.posts.length, 1, 'ISSUE8_PAGE_ZERO_RECOVERY_POSTS: recovery sends no calibration command');
+    assert.equal(h.status().held, null); assert.equal(h.status().profile.title, dflow.title);
+    assert.equal(h.status().profile.mode, 'auto');
+    assert.match(e['action-message'].textContent, /Kept ×2\.000 in Automatic for D-Flow \/ Step-down\. No new calibration change was sent\./);
+    assert.equal(e['recovery-panel'].hidden, true);
+    const saved = h.stored().machines['s:' + serial];
+    assert.deepEqual(saved.programs[review.profileKey], { target: 2, applied: 2 });
+    assert.equal(Object.prototype.hasOwnProperty.call(saved.programs, filterKey), false,
+      'ISSUE8_PAGE_CROSS_PROFILE_PROVENANCE: A\'s record is not written for B');
+    assert.equal(h.stored().lastRecovery.previousIntent.key, filterKey);
+  } finally { h.plugin.onUnload(); }
 });

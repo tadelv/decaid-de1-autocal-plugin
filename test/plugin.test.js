@@ -637,7 +637,9 @@ test('Check again reviews the current profile and a legacy intent without changi
   assert.equal(model.recovery.requiresSettledConfirmation, true);
   assert.deepEqual(h.stored(), before); assert.equal(h.writes.length, writes); assert.equal(h.posts.length, 0);
   await h.select(dflow); const other = await h.view(); assert.equal(other.profile.title, dflow.title);
-  assert.equal(other.recovery.available, false); assert.equal(other.recovery.reason, 'recovery_profile_mismatch');
+  // A profile change during verification is now reviewable on the profile that is active, and only there.
+  assert.equal(other.recovery.available, true); assert.equal(other.recovery.profileChanged, true);
+  assert.equal(other.recovery.profileKey, other.profile.key); assert.equal(other.recovery.action, 'reload_current');
   assert.deepEqual(h.stored(), before);
 });
 
@@ -2422,4 +2424,336 @@ test('neither retry caller trusts a serialized predecessor value as its reading'
   assert.equal(workflow.h.writes.length, workflow.written);
   assert.equal(workflow.h.status().decisions[0].reason, 'deferred_busy');
   assert.equal(workflow.internals.pending(), workflow.p);
+});
+
+// Issue #8, verbatim: the plugin writes a value for profile A, the operator switches to profile B before the
+// verification read, and the plugin holds the unresolved intent while B is the active profile. The paused
+// intent stays authoritative: nothing here resumes by itself or clears a hold from a matching number.
+async function crossProfileHold(options = {}) {
+  const filter = { title: 'Filter3', version: '1', steps: [{ name: 'pour', flow: 2 }] };
+  const dflow = { title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour', pressure: 6 }] };
+  const h = harness(options); h.current = 1;
+  if (options.emptyHistory) h.history = [];
+  h.workflow = { profile: structuredClone(filter) }; await h.start();
+  const filterKey = h.status().profile.key;
+  let inFlight = null, switched = null;
+  h.hook = (u, init) => {
+    if (inFlight === null && init.method === 'POST') {
+      inFlight = h.status(); // A's write is already accepted and durable; verification has not read back yet
+      h.workflow = { profile: structuredClone(dflow) };
+      switched = h.event('workflowUpdated', h.workflow); // the operator switches profile in that window
+    }
+  };
+  const response = await h.mode('manual', 2); // A's accepted write: POST 2.000 exactly once
+  await switched; h.hook = null;
+  const dflowKey = h.status().profile.key;
+  return { h, filter, dflow, filterKey, dflowKey, inFlight, response };
+}
+
+test('the reported #8 switch is held, distinguishes in-flight verification, and offers a cross-profile review', async () => {
+  const { h, dflow, filterKey, dflowKey, inFlight } = await crossProfileHold();
+  try {
+    assert.equal(h.posts.length, 1, 'ISSUE8_ZERO_RECOVERY_POSTS: the fixture sends A\'s command once');
+    assert.deepEqual(h.posts.map(p => p.flowMultiplier), [2]);
+    // In-flight: the intent is durable and unresolved, but nothing has been verified and no pause exists yet.
+    assert.ok(inFlight, 'ISSUE8_INFLIGHT_DISTINCT: the verification window was entered');
+    assert.equal(inFlight.held, null, 'ISSUE8_INFLIGHT_DISTINCT: an in-flight intent is not a held pause');
+    assert.equal(inFlight.verificationFailure, null, 'ISSUE8_INFLIGHT_DISTINCT: nothing failed yet');
+    assert.equal(inFlight.recovery, null, 'ISSUE8_INFLIGHT_DISTINCT: no recovery review exists in flight');
+    assert.equal(inFlight.unresolvedIntent.command, 2, 'ISSUE8_INFLIGHT_DISTINCT: the accepted command is durable');
+    // Held: the same intent now carries a failed verification and the active profile is B.
+    const s = h.status();
+    assert.equal(s.held, 'write_verification_failed', 'ISSUE8_INFLIGHT_DISTINCT: the failed verification holds');
+    assert.equal(s.unresolvedIntent.key, filterKey, 'ISSUE8_CROSS_PROFILE_PROVENANCE: A owns the intent');
+    assert.equal(s.profile.key, dflowKey, 'ISSUE8_CROSS_PROFILE_PROVENANCE: B is active');
+    assert.equal(s.verificationFailure.observed.profileKey, dflowKey);
+    assert.ok(s.verificationFailure.reasons.includes('profile_changed'));
+    assert.ok(s.verificationFailure.reasons.includes('controller_context_changed'));
+    assert.equal(s.calibrationWritesAllowed, false);
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, true, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE: the pause is not a dead end');
+    assert.equal(review.action, 'reload_current');
+    assert.equal(review.profileKey, dflowKey, 'ISSUE8_CROSS_PROFILE_PROVENANCE: the review is the active profile');
+    assert.equal(review.profileTitle, dflow.title);
+    assert.equal(review.profileChanged, true, 'ISSUE8_CROSS_PROFILE_PROVENANCE: a differing profile is explicit');
+    assert.equal(review.intentProfileKey, filterKey, 'ISSUE8_CROSS_PROFILE_PROVENANCE: A stays visible');
+    assert.equal(review.command, 2); assert.equal(review.value, 2); assert.equal(review.mode, 'auto');
+    assert.equal(review.requiresSettledConfirmation, true, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE: still explicit');
+    assert.equal(h.posts.length, 1, 'ISSUE8_ZERO_RECOVERY_POSTS: reviewing sends nothing');
+    assert.ok(h.status().held, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE: reviewing never clears the hold');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('a cross-profile reload rebases only the active profile, keeps A and audits A as the paused intent', async () => {
+  const { h, filterKey, dflowKey } = await crossProfileHold();
+  try {
+    const before = h.stored(), posted = h.posts.length;
+    const review = (await h.view()).recovery;
+    const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    assert.equal(response.status, 200, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE: the explicit reload is accepted');
+    const body = JSON.parse(response.body);
+    assert.equal(body.saved, true); assert.equal(body.mode, 'auto'); assert.equal(body.value, 2);
+    assert.equal(body.calibrationCommandSent, false);
+    assert.equal(h.status().held, null); assert.equal(h.status().unresolvedIntent, null);
+    assert.equal(h.status().profile.title, 'D-Flow / Step-down');
+    assert.equal(h.status().profile.mode, 'auto', 'ISSUE8_CROSS_PROFILE_RELOAD_ONLY_ACTIVE: B keeps its own mode');
+    assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS: recovery never resends A\'s command');
+    assert.equal(h.current, 2, 'ISSUE8_ZERO_RECOVERY_POSTS: the machine value is untouched');
+    const m = h.stored().machines['s:' + serial];
+    assert.deepEqual(m.programs[dflowKey], { target: 2, applied: 2 },
+      'ISSUE8_CROSS_PROFILE_RELOAD_ONLY_ACTIVE: the checked value is B\'s starting point');
+    assert.equal(Object.prototype.hasOwnProperty.call(m.programs, filterKey), false,
+      'ISSUE8_CROSS_PROFILE_PROVENANCE: A\'s learning record is not attributed to B');
+    assert.equal(m.programs[filterKey], before.machines['s:' + serial].programs[filterKey],
+      'ISSUE8_CROSS_PROFILE_PROVENANCE: A\'s record is untouched');
+    assert.equal(m.overrides['t:Filter3'], 2, 'ISSUE8_CROSS_PROFILE_PROVENANCE: A\'s Manual choice survives');
+    assert.equal(Object.prototype.hasOwnProperty.call(m.overrides, 't:D-Flow / Step-down'), false,
+      'ISSUE8_CROSS_PROFILE_RELOAD_ONLY_ACTIVE: Automatic is not turned into Manual');
+    assert.equal(m.expected, 2);
+    const audit = h.stored().lastRecovery;
+    assert.equal(audit.authority, 'operator_confirmed_reload_current');
+    assert.equal(audit.status, 'completed');
+    assert.equal(audit.profileKey, dflowKey); assert.equal(audit.profileTitle, 'D-Flow / Step-down');
+    assert.equal(audit.previousIntent.key, filterKey, 'ISSUE8_CROSS_PROFILE_PROVENANCE: A stays in the audit');
+    assert.equal(audit.previousIntent.command, 2); assert.equal(audit.previousIntent.kind, 'manual');
+    assert.equal(audit.previous.program, null); assert.equal(audit.previous.override, null);
+    assert.equal(audit.calibrationCommandSent, false);
+    assert.equal(h.status().decisions[0].reason, 'recovered_auto');
+    assert.ok(!h.status().decisions.some(d => d.reason === 'applied_verified'),
+      'ISSUE8_CROSS_PROFILE_PROVENANCE: A\'s command is never called verified');
+    // The same reviewed confirmation cannot be replayed: a second confirmation is a stale request.
+    assert.equal((await h.recover({ ...recoveryBody(review), action: 'reload_current' })).status, 409);
+    assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS: a replayed confirmation');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('a cross-profile reload on a third profile is a fresh review and leaves the other profiles untouched', async () => {
+  const { h, filterKey, dflowKey } = await crossProfileHold();
+  const third = { title: 'Third profile', version: '1', steps: [{ name: 'pour', pressure: 8 }] };
+  try {
+    await h.select(third);
+    const thirdKey = h.status().profile.key;
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, true, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE: A->B->C is reviewable');
+    assert.equal(review.profileKey, thirdKey); assert.equal(review.profileChanged, true);
+    assert.equal(review.intentProfileKey, filterKey);
+    const before = h.stored(), posted = h.posts.length;
+    const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    assert.equal(response.status, 200);
+    assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS');
+    const m = h.stored().machines['s:' + serial];
+    assert.deepEqual(m.programs[thirdKey], { target: 2, applied: 2 });
+    assert.equal(Object.prototype.hasOwnProperty.call(m.programs, dflowKey), false,
+      'ISSUE8_CROSS_PROFILE_PROVENANCE: B\'s record is never created from A\'s write');
+    assert.equal(m.overrides['t:Filter3'], 2);
+    assert.equal(Object.prototype.hasOwnProperty.call(m.overrides, 't:D-Flow / Step-down'), false);
+    assert.deepEqual(m.programs[filterKey], before.machines['s:' + serial].programs[filterKey]);
+    assert.equal(h.stored().lastRecovery.profileKey, thirdKey);
+    assert.equal(h.stored().lastRecovery.previousIntent.key, filterKey);
+    assert.equal(h.status().profile.title, 'Third profile');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('a prepared cross-profile reload cannot be lent to a third profile; its own profile can finish it', async () => {
+  const { h, dflowKey } = await crossProfileHold();
+  const third = { title: 'Third profile', version: '1', steps: [{ name: 'pour', pressure: 8 }] };
+  try {
+    h.failStorageAt = h.storageAttempts + 2; // the preparation lands, the completion write fails
+    const first = await h.recover({ ...recoveryBody((await h.view()).recovery), action: 'reload_current' });
+    assert.ok(first.status >= 400, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: the failed preparation is not a success');
+    const prepared = h.stored();
+    assert.ok(prepared.pending, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: the old intent stays durable');
+    assert.ok(prepared.lastRecovery, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: a prepared attempt exists');
+    assert.equal(prepared.lastRecovery.status, 'prepared');
+    assert.equal(prepared.lastRecovery.profileKey, dflowKey);
+    const previous = structuredClone(prepared.lastRecovery.previous);
+    await h.select(third);
+    const thirdKey = h.status().profile.key;
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, true, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE: the third profile is reviewable');
+    assert.equal(review.profileKey, thirdKey);
+    const before = h.stored(), posted = h.posts.length;
+    const refused = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    const body = JSON.parse(refused.body);
+    assert.equal(refused.status, 409, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: B\'s prepared attempt is not C\'s');
+    assert.equal(body.error, 'invalid_recovery_audit');
+    assert.equal(body.field, 'profile', 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: the binding is named');
+    assert.notEqual(body.saved, true);
+    assert.deepEqual(h.stored(), before, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: nothing is overwritten');
+    assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS');
+    assert.equal(Object.prototype.hasOwnProperty.call(h.stored().machines['s:' + serial].programs, thirdKey), false);
+    // Returning to the profile the attempt was prepared for lets that same attempt finish.
+    await h.select({ title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour', pressure: 6 }] });
+    const retryReview = (await h.view()).recovery;
+    assert.equal(retryReview.available, true); assert.equal(retryReview.profileKey, dflowKey);
+    const retry = await h.recover({ ...recoveryBody(retryReview), action: 'reload_current' });
+    assert.equal(retry.status, 200, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: the same attempt can finish');
+    const audit = h.stored().lastRecovery, m = h.stored().machines['s:' + serial];
+    assert.equal(audit.status, 'completed'); assert.equal(audit.attempts, 2);
+    assert.equal(audit.profileKey, dflowKey);
+    assert.deepEqual(audit.previous, previous, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: the audit is not rebuilt');
+    assert.deepEqual(m.programs[dflowKey], { target: 2, applied: 2 });
+    assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS');
+    assert.equal(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('returning to the written profile before recovery reviews that profile and still needs confirmation', async () => {
+  const { h, filter, filterKey } = await crossProfileHold();
+  try {
+    await h.select(filter);
+    await h.event('workflowUpdated', h.workflow); // an identical workflow refresh keeps the same review
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, true);
+    assert.equal(review.profileKey, filterKey);
+    assert.equal(review.profileChanged, false, 'A->B->A reviews the written profile itself');
+    const posted = h.posts.length;
+    const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    assert.equal(response.status, 200);
+    assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS');
+    assert.equal(h.status().profile.title, 'Filter3');
+    assert.equal(h.status().profile.mode, 'manual', 'the written profile keeps its own Manual choice');
+    assert.equal(h.stored().lastRecovery.profileKey, filterKey);
+    assert.equal(h.stored().lastRecovery.previousIntent.key, filterKey);
+    assert.equal(h.status().decisions[0].reason, 'recovered_manual');
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const change of ['value', 'busy', 'wrong serial', 'wrong model', 'unload', 'disable']) {
+  test(`a cross-profile review is void after ${change} changes, with no writes and no commands`, async () => {
+    const { h } = await crossProfileHold();
+    try {
+      const review = (await h.view()).recovery, before = h.stored(), posted = h.posts.length;
+      assert.equal(review.available, true, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE');
+      if (change === 'value') h.current = 1;
+      if (change === 'busy') h.state = 'espresso';
+      if (change === 'wrong serial') h.machine.serialNumber = 'another-de1';
+      if (change === 'wrong model') h.machine.model = 'DE1Plus';
+      if (change === 'unload') h.plugin.onUnload();
+      if (change === 'disable') h.plugin.onLoad({ Enabled: false, ExpectedSerial: serial });
+      const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+      assert.ok(response.status >= 400, change);
+      assert.deepEqual(h.stored(), before, change + ': durable state is untouched');
+      assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS: ' + change);
+      assert.ok(h.status().unresolvedIntent, change + ': the intent stays retained');
+      assert.notEqual(h.status().held, null, change + ': the pause stays');
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+test('a busy cross-profile review is unavailable rather than a pause with no review', async () => {
+  const { h } = await crossProfileHold();
+  try {
+    h.state = 'espresso';
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, false); assert.equal(review.reason, 'machine_busy');
+    const before = h.stored(), posted = h.posts.length;
+    assert.equal((await h.recover({ ...recoveryBody(review), action: 'reload_current' })).status, 409);
+    assert.deepEqual(h.stored(), before); assert.equal(h.posts.length, posted);
+    h.state = 'idle';
+    const fresh = (await h.view()).recovery;
+    assert.equal(fresh.available, true);
+    assert.notEqual(fresh.context, review.context, 'a busy round-trip ends the earlier consent');
+    assert.equal((await h.recover({ ...recoveryBody(fresh), action: 'reload_current' })).status, 200);
+    assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS');
+  } finally { h.plugin.onUnload(); }
+});
+
+for (const failure of ['write', 'ack']) {
+  test(`a cross-profile reload ${failure} failure retains the hold, the intent and the paused count`, async () => {
+    const options = {}, { h } = await crossProfileHold(options);
+    try {
+      const review = (await h.view()).recovery, posted = h.posts.length, intentBefore = h.stored().pending;
+      assert.equal(review.available, true);
+      if (failure === 'write') h.failStorage = true; else options.ackAt = h.storageAttempts + 1;
+      const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+      assert.ok(response.status >= 400, failure);
+      assert.ok(h.status().unresolvedIntent, failure + ': the intent is retained');
+      assert.notEqual(h.status().held, null, failure + ': the pause is retained');
+      assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS: ' + failure);
+      if (failure === 'ack') {
+        assert.equal(h.status().held, 'storage_ack_timeout');
+        assert.ok(h.stored().pending, 'the possibly durable preparation is readable, not claimed as success');
+      } else assert.deepEqual(h.stored().pending, intentBefore, 'the retained intent is not consumed');
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+test('a restarted controller can explicitly reload a cross-profile hold with zero commands', async () => {
+  const first = await crossProfileHold();
+  try {
+    const saved = first.h.stored();
+    const restart = harness({ saved }); restart.current = 2;
+    restart.workflow = { profile: structuredClone(first.dflow) }; await restart.start();
+    try {
+      assert.equal(restart.status().held, 'unresolved_write_intent');
+      const review = (await restart.view()).recovery;
+      assert.equal(review.available, true, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE: the review survives a restart');
+      assert.equal(review.profileChanged, true);
+      assert.equal(review.profileKey, first.dflowKey);
+      assert.equal((await restart.recover({ ...recoveryBody(review), action: 'reload_current' })).status, 200);
+      assert.equal(restart.status().held, null);
+      assert.equal(restart.posts.length, 0, 'ISSUE8_ZERO_RECOVERY_POSTS: nothing is sent after a restart');
+      assert.equal(restart.stored().lastRecovery.previousIntent.key, first.filterKey);
+    } finally { restart.plugin.onUnload(); }
+  } finally { first.h.plugin.onUnload(); }
+});
+
+test('shots stored while paused are explicitly skipped and cannot replay into writes later', async () => {
+  const { h, filter, dflow } = await crossProfileHold({ emptyHistory: true });
+  try {
+    const heldShot = shot('held', 1.7, 2), machine = 's:' + serial;
+    heldShot.timestamp = new Date(Date.now() - 60000).toISOString();
+    heldShot.workflow.profile = structuredClone(filter); // the shot belongs to the paused profile A
+    h.shots.push(heldShot);
+    const before = h.stored(), posted = h.posts.length;
+    await h.store('held');
+    const s = h.status();
+    assert.equal(s.decisions[0].reason, 'shot_skipped_while_paused',
+      'ISSUE8_SHOT_SKIP_EXPLICIT: a paused shot is logged, not silently consumed');
+    assert.equal(s.decisions[0].shotId, 'held');
+    assert.equal(s.decisions[0].held, 'write_verification_failed');
+    assert.equal(s.shotsSkippedWhilePaused.active, true);
+    assert.equal(s.shotsSkippedWhilePaused.count, 1);
+    assert.equal(s.shotsSkippedWhilePaused.lastShotId, 'held');
+    assert.equal(s.calibrationWritesAllowed, false);
+    assert.deepEqual(h.stored().machines[machine], before.machines[machine],
+      'ISSUE8_SHOT_SKIP_EXPLICIT: a paused shot is neither learned nor consumed');
+    assert.equal(h.posts.length, posted, 'ISSUE8_SHOT_SKIP_EXPLICIT');
+    assert.ok(h.status().held, 'ISSUE8_SHOT_SKIP_EXPLICIT: the pause is unchanged');
+    // Recovery fences the window: the same delayed shot cannot teach afterwards.
+    const review = (await h.view()).recovery;
+    assert.equal((await h.recover({ ...recoveryBody(review), action: 'reload_current' })).status, 200);
+    await h.store('held');
+    assert.equal(h.posts.length, posted, 'ISSUE8_SHOT_FENCE: a held shot cannot replay into a write');
+    assert.ok(h.status().decisions.some(d => d.reason === 'old_or_duplicate_shot' && d.shotId === 'held'),
+      'ISSUE8_SHOT_FENCE: the fenced shot is recorded as old');
+    // A genuinely new shot is evaluated again after recovery.
+    const fresh = shot('fresh', 2, 3);
+    fresh.timestamp = new Date(Date.now() + 60000).toISOString();
+    fresh.workflow.profile = structuredClone(dflow);
+    h.shots.push(fresh); await h.store('fresh');
+    assert.equal(h.posts.length, posted, 'ISSUE8_SHOT_FENCE: the estimate equals the kept value');
+    assert.ok(h.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'fresh'),
+      'ISSUE8_SHOT_FENCE: new shots are evaluated again once calibration resumes');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('a workflow read that moves to another profile during a cross-profile reload resumes nothing', async () => {
+  const { h } = await crossProfileHold();
+  const third = { title: 'Third profile', version: '1', steps: [{ name: 'pour', pressure: 8 }] };
+  try {
+    const review = (await h.view()).recovery, before = h.stored(), posted = h.posts.length;
+    assert.equal(review.available, true, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE');
+    let reads = 0;
+    h.hook = u => {
+      if (u.pathname.endsWith('/workflow') && ++reads === 2) h.workflow = { profile: structuredClone(third) };
+    };
+    const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    assert.equal(response.status, 409);
+    assert.deepEqual(h.stored(), before, 'a concurrent workflow read never commits');
+    assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS: a concurrent workflow read');
+    assert.ok(h.status().unresolvedIntent);
+    assert.notEqual(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
 });
