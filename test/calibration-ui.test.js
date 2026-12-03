@@ -385,6 +385,28 @@ test('cross-profile recovery copy names the differing profile and sends only the
   assert.match(e['action-message'].textContent, /Kept ×2\.000 in Automatic for D-Flow \/ Step-down/);
 });
 
+test('a prepared recovery for another profile is not offered and names the profile to select', async () => {
+  const h = harness();
+  h.state.held = 'unresolved_write_intent';
+  h.state.recovery = { available: false, reason: 'prepared_profile_mismatch', action: 'reload_current', mode: 'auto',
+    context: 'epoch-1', profileKey: 'third', profileTitle: 'Third profile', value: 1, command: 2,
+    preparedProfileKey: 'dflow', preparedProfileTitle: 'D-Flow / Step-down' };
+  const model = await h.model();
+  assert.match(model.recoveryText, /A recovery for D-Flow \/ Step-down is already prepared\. Select D-Flow \/ Step-down to finish it/,
+    'ISSUE8_UI_PREPARED_PROFILE_ACTION: the review names the profile to select');
+  const b = browser(h), e = b.elements;
+  b.model.canSetMode = false; b.model.mode = 'Calibration paused'; b.model.recovery = model.recovery; b.model.recoveryText = model.recoveryText;
+  await new Promise(resolve => setImmediate(resolve));
+  await b.timers[0]();
+  assert.equal(e['recovery-panel'].hidden, false);
+  assert.match(e['recovery-summary'].textContent, /Select D-Flow \/ Step-down to finish it/);
+  assert.equal(e['recovery-confirm'].disabled, true);
+  assert.equal(e.recover.disabled, true, 'ISSUE8_UI_PREPARED_PROFILE_ACTION: no request is offered');
+  e['recovery-confirm'].checked = true; e['recovery-confirm'].listeners.change();
+  await e.recover.listeners.click();
+  assert.equal(b.recoveries.length, 0); assert.equal(b.commands.length, 0);
+});
+
 test('a paused calibration explicitly says that shots are being skipped', async () => {
   const h = harness();
   h.state.held = 'write_verification_failed';
