@@ -81,13 +81,15 @@ function controlledTimers(clock) {
 
 function harness(options = {}) {
   const calls = [], writes = [], posts = [];
-  let plugin, stored = options.saved;
+  let plugin, stored = options.saved, acknowledged = options.saved;
   const h = { current: 1.13, state: 'idle', workflow: { profile: structuredClone(profile) },
     machine: { model: 'DE1Pro', serialNumber: serial }, shots: options.shots || [shot()],
     history: [{ timestamp: '2026-11-26T12:00:00.000000' }], calls, writes, posts,
-    failStorage: false, failStorageAt: null, storageAttempts: 0, failPost: false, wrongReadback: false, hook: null, ackHook: null, response: null,
+    failStorage: false, failStorageAt: null, storageAttempts: 0, holdAckAt: null, holdAckWhere: null, heldAck: null, failPost: false, wrongReadback: false, hook: null, ackHook: null, response: null,
     status: () => JSON.parse(plugin.__httpRequestHandler({ endpoint: 'status' }).body),
     stored: () => structuredClone(stored),
+    // The state the host actually acknowledged: what a restart-after-unload/hard-kill may find persisted.
+    acked: () => structuredClone(acknowledged),
     async mode(mode, value, extra = {}) {
       const s = h.status();
       return await plugin.__httpRequestHandler({ endpoint: 'mode', method: 'POST', body: { mode, value, profileKey: s.profile?.key, context: s.context, ...extra } });
@@ -102,6 +104,15 @@ function harness(options = {}) {
     async recover(body) { return await plugin.__httpRequestHandler({ endpoint: 'recover', method: 'POST', body }); },
     async store(id = 'new') { await plugin.onEvent({ name: 'shotStored', payload: { id } }); },
     async select(next) { h.workflow = { profile: structuredClone(next) }; await h.event('workflowUpdated', h.workflow); },
+    // A deliberately held storage acknowledgement: the controller keeps waiting for writes until the test releases
+    // them, so an event can be delivered while the pause is still the authority instead of after the acknowledgement.
+    releaseAck() { const ack = h.heldAck; h.heldAck = null; if (ack) ack(); },
+    async waitAck() {
+      for (let i = 0; i < 500 && !h.heldAck; i++) await new Promise(resolve => setImmediate(resolve));
+      assert.ok(h.heldAck, 'the storage acknowledgement was never held');
+    },
+    // Bounded: lets queued controller work run without depending on any particular microtask ordering.
+    async settle(ticks = 60) { for (let i = 0; i < ticks; i++) await new Promise(resolve => setImmediate(resolve)); },
   };
   const host = { log() {}, __seam: options.seam || null, storage(command) {
     assert.equal(command.namespace, 'auto-flow-cal.reaplugin');
@@ -114,11 +125,18 @@ function harness(options = {}) {
     h.storageAttempts++;
     if (h.failStorage || h.storageAttempts === h.failStorageAt) throw new Error('disk failure');
     stored = structuredClone(command.data); writes.push(stored);
-    if (options.ack !== false && options.ackAt !== h.storageAttempts) queueMicrotask(() => {
-      plugin.onEvent({ name: 'storageWrite', payload: structuredClone(stored) });
-      // Runs after the acknowledgement and before the request continues, so a real-world change can land in that window.
-      if (h.ackHook) h.ackHook();
-    });
+    if (options.ack !== false && options.ackAt !== h.storageAttempts) {
+      const payload = structuredClone(stored), fire = () => {
+        acknowledged = structuredClone(payload);
+        plugin.onEvent({ name: 'storageWrite', payload: structuredClone(payload) });
+        // Runs after the acknowledgement and before the request continues, so a real-world change can land in that window.
+        if (h.ackHook) h.ackHook();
+      };
+      // A deliberately held acknowledgement: the controller keeps waiting until the test releases this write.
+      const held = h.holdAckAt === h.storageAttempts || !!(h.holdAckWhere && h.holdAckWhere(payload));
+      if (held) h.heldAck = () => queueMicrotask(fire);
+      else queueMicrotask(fire);
+    }
   } };
   plugin = vm.runInNewContext((options.seam ? instrumented(payload.plugin) : payload.plugin) + '\ncreatePlugin', {
     ...(options.clock ? { Date: options.clock.Date } : {}),
@@ -844,8 +862,12 @@ test('reload-current persistence failures and missing acknowledgements keep the 
     assert.ok(h.status().held); assert.ok(h.stored().pending); assert.equal(h.posts.length, 0);
     assert.equal(h.status().profile.mode, 'auto');
     const events = h.storageAttempts;
-    await h.event('stateUpdate', {}); await h.event('workflowUpdated', h.workflow); await h.store();
-    assert.equal(h.storageAttempts, events); assert.equal(h.posts.length, 0, 'no automatic retry');
+    await h.event('stateUpdate', {}); await h.event('workflowUpdated', h.workflow);
+    assert.equal(h.storageAttempts, events, 'the failed write is never retried automatically');
+    await h.store();
+    assert.equal(h.posts.length, 0, 'no automatic retry');
+    assert.equal(h.storageAttempts, events,
+      'the paused shot is neither applied nor written separately: its exclusion rides the resume snapshot');
     const restart = harness({ saved: h.stored() }); restart.current = 1; restart.workflow = h.workflow; await restart.start();
     assert.ok(restart.status().held); assert.equal(restart.posts.length, 0);
   }
@@ -2570,14 +2592,16 @@ test('a prepared cross-profile reload cannot be lent to a third profile; its own
     await h.select(third);
     const thirdKey = h.status().profile.key;
     const review = (await h.view()).recovery;
-    assert.equal(review.available, true, 'ISSUE8_CROSS_PROFILE_RECOVERY_AVAILABLE: the third profile is reviewable');
+    // P2: the prepared attempt is bound to B, so C's review is unavailable and names the profile to select.
+    assert.equal(review.available, false, 'ISSUE8_PREPARED_PROFILE_BINDING: C cannot borrow B\'s prepared attempt');
+    assert.equal(review.reason, 'prepared_profile_mismatch', 'ISSUE8_PREPARED_PROFILE_BINDING: the cause is named');
     assert.equal(review.profileKey, thirdKey);
+    assert.equal(review.preparedProfileKey, dflowKey, 'ISSUE8_PREPARED_PROFILE_BINDING: the prepared profile is named');
+    assert.equal(review.preparedProfileTitle, 'D-Flow / Step-down', 'ISSUE8_PREPARED_PROFILE_BINDING: actionable profile');
     const before = h.stored(), posted = h.posts.length;
     const refused = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
     const body = JSON.parse(refused.body);
     assert.equal(refused.status, 409, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: B\'s prepared attempt is not C\'s');
-    assert.equal(body.error, 'invalid_recovery_audit');
-    assert.equal(body.field, 'profile', 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: the binding is named');
     assert.notEqual(body.saved, true);
     assert.deepEqual(h.stored(), before, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: nothing is overwritten');
     assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS');
@@ -2595,6 +2619,421 @@ test('a prepared cross-profile reload cannot be lent to a third profile; its own
     assert.deepEqual(m.programs[dflowKey], { target: 2, applied: 2 });
     assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS');
     assert.equal(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+// P2, verbatim: a prepared recovery must be bound to its profile on every recovery path. A 2.0.1 page omits the
+// action and only matches the paused command -- on the very profile that owns the retained intent -- so it is the
+// request that could overwrite or bypass the prepared attempt. It must fail closed and change nothing.
+test('a legacy action-omitted recovery cannot bypass a prepared reload bound to another profile', async () => {
+  const { h, filter, filterKey } = await crossProfileHold();
+  try {
+    h.failStorageAt = h.storageAttempts + 2; // the preparation lands, the completion write fails
+    assert.ok((await h.recover({ ...recoveryBody((await h.view()).recovery), action: 'reload_current' })).status >= 400);
+    const prepared = h.stored();
+    assert.ok(prepared.pending); assert.equal(prepared.lastRecovery.status, 'prepared');
+    const provenance = { previousIntent: structuredClone(prepared.lastRecovery.previousIntent),
+      previous: structuredClone(prepared.lastRecovery.previous), profileKey: prepared.lastRecovery.profileKey,
+      profileTitle: prepared.lastRecovery.profileTitle };
+    h.failStorageAt = null;
+    // Back on A, the profile that owns the retained intent, and the machine reads the paused command again: the
+    // matching-only legacy request would be accepted here if the prepared attempt did not bind the profile.
+    await h.select(filter); h.current = 2;
+    assert.equal(h.status().profile.key, filterKey);
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, false, 'ISSUE8_LEGACY_BYPASS: A cannot finish B\'s prepared attempt');
+    assert.equal(review.reason, 'prepared_profile_mismatch');
+    assert.equal(review.preparedProfileTitle, 'D-Flow / Step-down');
+    const before = h.stored(), posted = h.posts.length, writes = h.writes.length;
+    const legacy = await h.recover({ context: review.context, profileKey: filterKey, value: 2, confirmSettled: true });
+    assert.equal(legacy.status, 409, 'ISSUE8_LEGACY_BYPASS: an action-omitted request never overwrites it');
+    assert.notEqual(JSON.parse(legacy.body).saved, true);
+    assert.deepEqual(h.stored(), before, 'ISSUE8_LEGACY_BYPASS: nothing is durably rewritten');
+    assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+    const after = h.stored().lastRecovery;
+    assert.deepEqual({ previousIntent: after.previousIntent, previous: after.previous, profileKey: after.profileKey,
+      profileTitle: after.profileTitle }, provenance, 'ISSUE8_LEGACY_BYPASS: the prepared provenance is intact');
+    assert.equal(after.status, 'prepared');
+    assert.ok(h.status().held, 'ISSUE8_LEGACY_BYPASS: the controller stays paused');
+    assert.ok(h.status().unresolvedIntent, 'ISSUE8_LEGACY_BYPASS: the retained intent is not consumed');
+  } finally { h.plugin.onUnload(); }
+});
+
+// The same bypass on the profile the attempt was prepared for: only the explicit reload may finish a prepared
+// attempt, so an action-omitted request on its own profile cannot replace the retained audit either.
+test('a legacy action-omitted recovery cannot overwrite a prepared reload on its own profile', async () => {
+  const { saved, filter } = await preparedReload('auto');
+  const prepared = structuredClone(saved);
+  const h = harness({ saved }); h.current = 2; h.workflow = { profile: structuredClone(filter) }; await h.start();
+  try {
+    assert.equal(h.status().held, 'unresolved_write_intent');
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, true, 'ISSUE8_PREPARED_SELF_BINDING: its own profile can finish it');
+    const before = h.stored(), posted = h.posts.length, writes = h.writes.length;
+    const legacy = await h.recover(recoveryBody(review)), body = JSON.parse(legacy.body);
+    assert.equal(legacy.status, 409, 'ISSUE8_PREPARED_SELF_BINDING: the matching-only request is not a finish');
+    assert.equal(body.error, 'prepared_recovery_requires_reload');
+    assert.notEqual(body.saved, true);
+    assert.deepEqual(h.stored(), before, 'ISSUE8_PREPARED_SELF_BINDING: the retained audit is not replaced');
+    assert.deepEqual(h.stored().lastRecovery.previous, prepared.lastRecovery.previous);
+    assert.deepEqual(h.stored().lastRecovery.previousIntent, prepared.lastRecovery.previousIntent);
+    assert.equal(h.stored().lastRecovery.profileKey, prepared.lastRecovery.profileKey);
+    assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+    // The explicit reload on that same profile still finishes the prepared attempt.
+    const retry = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    assert.equal(retry.status, 200, 'ISSUE8_PREPARED_SELF_BINDING: the same attempt can still finish');
+    const audit = h.stored().lastRecovery;
+    assert.equal(audit.status, 'completed'); assert.equal(audit.attempts, 2);
+    assert.deepEqual(audit.previous, prepared.lastRecovery.previous, 'the audit is not rebuilt');
+    assert.equal(h.stored().pending, null); assert.equal(h.posts.length, posted);
+  } finally { h.plugin.onUnload(); }
+});
+
+// A reload attempt whose record lost its status is a partial attempt, not history: it must keep binding its profile
+// and stay closed for every recovery request, including the legacy action-omitted one.
+for (const [label, corrupt] of [
+  ['its status is missing', audit => { delete audit.status; }],
+  ['its status is unreadable', audit => { audit.status = 'interrupted'; }],
+]) {
+  test(`a legacy action-omitted recovery cannot overwrite a retained reload audit whose ${label}`, async () => {
+    const { saved, filter } = await preparedReload('auto');
+    const prepared = structuredClone(saved);
+    corrupt(prepared.lastRecovery);
+    const h = harness({ saved: prepared }); h.current = 2; h.workflow = { profile: structuredClone(filter) }; await h.start();
+    try {
+      assert.equal(h.status().held, 'unresolved_write_intent');
+      const review = (await h.view()).recovery;
+      assert.equal(review.available, true, 'the profile the attempt was prepared for is still reviewed');
+      assert.equal(review.preparedProfileTitle, 'Filter3');
+      const before = h.stored(), posted = h.posts.length, writes = h.writes.length;
+      const legacy = await h.recover(recoveryBody(review)), body = JSON.parse(legacy.body);
+      assert.equal(legacy.status, 409, 'ISSUE8_PARTIAL_AUDIT_ALL_ACTIONS: a partial attempt is never overwritten');
+      assert.equal(body.error, 'invalid_recovery_audit');
+      assert.equal(body.field, 'status', 'ISSUE8_PARTIAL_AUDIT_ALL_ACTIONS: the unreadable status is named');
+      assert.notEqual(body.saved, true);
+      assert.deepEqual(h.stored(), before, 'ISSUE8_PARTIAL_AUDIT_ALL_ACTIONS: the retained intent and audit stay as they were');
+      assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+      const reload = await h.recover({ ...recoveryBody(review), action: 'reload_current' }), reloadBody = JSON.parse(reload.body);
+      assert.equal(reload.status, 409); assert.equal(reloadBody.error, 'invalid_recovery_audit');
+      assert.equal(reloadBody.field, 'status');
+      assert.deepEqual(h.stored(), before, 'ISSUE8_PARTIAL_AUDIT_ALL_ACTIONS: the reload path reports the same reason');
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// The same partial attempt must not be lent to another active profile either, in the review or on the write path.
+test('a retained reload audit whose status is missing still binds its profile', async () => {
+  const { saved, filterKey } = await preparedReload('auto');
+  const prepared = structuredClone(saved);
+  delete prepared.lastRecovery.status;
+  const dflow = { title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour', pressure: 6 }] };
+  const h = harness({ saved: prepared }); h.current = 1; h.workflow = { profile: structuredClone(dflow) }; await h.start();
+  try {
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, false, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: a partial attempt is not lent');
+    assert.equal(review.reason, 'prepared_profile_mismatch');
+    assert.equal(review.preparedProfileKey, filterKey);
+    assert.equal(review.preparedProfileTitle, 'Filter3');
+    const before = h.stored(), posted = h.posts.length;
+    const legacy = await h.recover({ context: review.context, profileKey: review.profileKey, value: review.value, confirmSettled: true });
+    assert.equal(legacy.status, 409, 'ISSUE8_PARTIAL_AUDIT_PROFILE_BINDING: no action-omitted request may finish it');
+    assert.notEqual(JSON.parse(legacy.body).saved, true);
+    assert.deepEqual(h.stored(), before); assert.equal(h.posts.length, posted);
+    assert.equal(h.stored().lastRecovery.status, undefined, 'the partial attempt is never rewritten into another request');
+  } finally { h.plugin.onUnload(); }
+});
+
+// The same recognition must not depend on the record's own discriminator: a prepared attempt whose status survived but
+// whose authority did not stays bound to its profile and stays closed for every recovery request.
+for (const [label, corrupt] of [
+  ['its authority is missing', audit => { delete audit.authority; }],
+  ['its authority is unreadable', audit => { audit.authority = 'operator_confirmed_reload'; }],
+]) {
+  test(`a retained prepared audit whose ${label} fails closed instead of being rebuilt`, async () => {
+    const { saved, filter } = await preparedReload('auto');
+    const prepared = structuredClone(saved);
+    corrupt(prepared.lastRecovery);
+    const h = harness({ saved: prepared }); h.current = 2; h.workflow = { profile: structuredClone(filter) }; await h.start();
+    try {
+      assert.equal(h.status().held, 'unresolved_write_intent');
+      const review = (await h.view()).recovery;
+      assert.equal(review.available, true, 'the prepared profile is still reviewed');
+      const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+      const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' }), body = JSON.parse(response.body);
+      assert.equal(response.status, 409, 'ISSUE8_AUDIT_AUTHORITY: a damaged discriminator never rebuilds the attempt');
+      assert.equal(body.error, 'invalid_recovery_audit');
+      assert.equal(body.field, 'authority', 'ISSUE8_AUDIT_AUTHORITY: the unreadable authority is named');
+      assert.notEqual(body.saved, true);
+      assert.deepEqual(h.stored(), before, 'ISSUE8_AUDIT_AUTHORITY: nothing is durably rewritten');
+      assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+      assert.deepEqual(h.stored().lastRecovery, prepared.lastRecovery, 'the retained audit is unchanged');
+      assert.ok(h.stored().pending, 'the retained intent is not consumed');
+      // The same record still binds its profile in the review.
+      const dflow = { title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour', pressure: 6 }] };
+      await h.select(dflow);
+      const elsewhere = (await h.view()).recovery;
+      assert.equal(elsewhere.available, false, 'ISSUE8_AUDIT_AUTHORITY: the damaged attempt still binds');
+      assert.equal(elsewhere.reason, 'prepared_profile_mismatch');
+      assert.equal(elsewhere.preparedProfileTitle, 'Filter3');
+      const legacy = await h.recover({ context: elsewhere.context, profileKey: elsewhere.profileKey, value: elsewhere.value, confirmSettled: true });
+      assert.equal(legacy.status, 409);
+      assert.deepEqual(h.stored(), before);
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// A retained attempt with no readable identity at all is still that attempt: identity never decides whether the
+// provenance is validated, so it fails closed instead of being rebuilt from the values a recovery would write.
+for (const [label, action, expected] of [
+  ['a reload request', 'reload_current', { error: 'invalid_recovery_audit', field: 'intent' }],
+  ['a qualifying legacy request', undefined, { error: 'prepared_recovery_requires_reload', field: undefined }],
+]) {
+  test(`a retained reload audit with no readable identity fails closed for ${label}`, async () => {
+    const { saved, filter } = await preparedReload('auto');
+    const prepared = structuredClone(saved);
+    delete prepared.lastRecovery.intent;
+    delete prepared.lastRecovery.previousIntent;
+    const h = harness({ saved: prepared }); h.current = 2; h.workflow = { profile: structuredClone(filter) }; await h.start();
+    try {
+      assert.equal(h.status().held, 'unresolved_write_intent');
+      const review = (await h.view()).recovery;
+      assert.equal(review.available, true);
+      const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+      const body = action ? { ...recoveryBody(review), action } : recoveryBody(review);
+      const response = await h.recover(body), answer = JSON.parse(response.body);
+      assert.equal(response.status, 409, 'ISSUE8_AUDIT_IDENTITY: an unreadable attempt is never replaced');
+      assert.equal(answer.error, expected.error);
+      assert.equal(answer.field, expected.field);
+      assert.notEqual(answer.saved, true);
+      assert.deepEqual(h.stored(), before, 'ISSUE8_AUDIT_IDENTITY: nothing is durably rewritten');
+      assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+      assert.deepEqual(h.stored().lastRecovery, prepared.lastRecovery, 'ISSUE8_AUDIT_IDENTITY: the audit is unchanged');
+      assert.ok(h.stored().pending, 'ISSUE8_AUDIT_IDENTITY: the retained intent is not consumed');
+      assert.ok(h.status().held);
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// Losing every discriminator is not the same as having no retained attempt: the surviving profile and provenance
+// fields must still bind it, and no request shape may rebuild it.
+for (const [label, corrupt] of [
+  ['both are missing', audit => { delete audit.status; delete audit.authority; }],
+  ['both are unreadable', audit => { audit.status = 'interrupted'; audit.authority = 'operator_confirmed_reload'; }],
+]) {
+  test(`a retained reload attempt whose status and authority are ${label} fails closed`, async () => {
+    const { saved, filter, filterKey } = await preparedReload('auto');
+    const prepared = structuredClone(saved);
+    corrupt(prepared.lastRecovery);
+    const dflow = { title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour', pressure: 6 }] };
+    const h = harness({ saved: prepared }); h.current = 1; h.workflow = { profile: structuredClone(dflow) }; await h.start();
+    try {
+      assert.equal(h.status().held, 'unresolved_write_intent');
+      const elsewhere = (await h.view()).recovery;
+      assert.equal(elsewhere.available, false, 'ISSUE8_AUDIT_DISCRIMINATORS: a damaged attempt is not lent to another profile');
+      assert.equal(elsewhere.reason, 'prepared_profile_mismatch');
+      assert.equal(elsewhere.preparedProfileKey, filterKey);
+      const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+      const refused = await h.recover({ ...recoveryBody(elsewhere), action: 'reload_current' });
+      assert.equal(refused.status, 409, 'ISSUE8_AUDIT_DISCRIMINATORS: an unavailable review is enforced');
+      assert.deepEqual(h.stored(), before); assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+      // Back on the prepared profile the backend guard itself refuses both request shapes.
+      await h.select(filter); h.current = 2; // the machine reads the paused command, so a legacy request qualifies
+      const review = (await h.view()).recovery;
+      assert.equal(review.available, true);
+      for (const body of [{ ...recoveryBody(review), action: 'reload_current' }, recoveryBody(review)]) {
+        const response = await h.recover(body), answer = JSON.parse(response.body);
+        assert.equal(response.status, 409, 'ISSUE8_AUDIT_DISCRIMINATORS: no request shape may rebuild the attempt');
+        assert.equal(answer.error, 'invalid_recovery_audit');
+        assert.notEqual(answer.saved, true);
+        assert.deepEqual(h.stored(), before, 'ISSUE8_AUDIT_DISCRIMINATORS: nothing is durably rewritten');
+        assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+        assert.deepEqual(h.stored().lastRecovery, prepared.lastRecovery, 'ISSUE8_AUDIT_DISCRIMINATORS: the raw audit is preserved');
+        assert.ok(h.stored().pending, 'ISSUE8_AUDIT_DISCRIMINATORS: the retained intent is not consumed');
+      }
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// A non-null audit with no recognizable marker at all is unknown, not absent, and is never reconstructed.
+test('a markerless retained audit is never treated as absent', async () => {
+  const { saved, filter } = await preparedReload('auto');
+  const prepared = structuredClone(saved);
+  prepared.lastRecovery = {};
+  const h = harness({ saved: prepared }); h.current = 1; h.workflow = { profile: structuredClone(filter) }; await h.start();
+  try {
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, false, 'ISSUE8_AUDIT_UNKNOWN: an unknown audit is not history');
+    assert.equal(review.reason, 'prepared_profile_mismatch');
+    const before = h.stored(), writes = h.writes.length;
+    const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    assert.equal(response.status, 409);
+    assert.deepEqual(h.stored(), before); assert.equal(h.writes.length, writes);
+    assert.deepEqual(h.stored().lastRecovery, {}, 'the unknown audit is untouched');
+    assert.ok(h.stored().pending);
+  } finally { h.plugin.onUnload(); }
+});
+
+// A foreign authority on a record that still claims to be prepared must reject, never rebuild.
+test('a retained audit with a foreign authority cannot rebuild its provenance', async () => {
+  const { saved, filter } = await preparedReload('auto');
+  const prepared = structuredClone(saved);
+  prepared.lastRecovery.authority = 'operator_accepted_current';
+  const h = harness({ saved: prepared }); h.current = 2; h.workflow = { profile: structuredClone(filter) }; await h.start();
+  try {
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, true);
+    const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+    const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' }), body = JSON.parse(response.body);
+    assert.equal(response.status, 409, 'ISSUE8_AUDIT_UNKNOWN: a foreign authority never rebuilds the attempt');
+    assert.equal(body.error, 'invalid_recovery_audit'); assert.equal(body.field, 'authority');
+    assert.deepEqual(h.stored(), before); assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+    assert.deepEqual(h.stored().lastRecovery, prepared.lastRecovery);
+    assert.ok(h.stored().pending);
+  } finally { h.plugin.onUnload(); }
+});
+
+// Positive controls: the historical shapes this plugin writes are still history, so a new pause can recover normally.
+const knownHistory = [
+  ['legacy Manual', filterKey => ({ previousIntent: { serial, model: 'DE1Pro', key: filterKey, shotId: null, expected: 2, command: 2, kind: 'learning' },
+    authority: 'operator_confirmed_manual', serial, profileKey: filterKey, value: 1, confirmedSettled: true, at: '2026-11-26T12:00:00.000Z' })],
+  ['accepted current', filterKey => ({ authority: 'operator_accepted_current', serial, profileKey: filterKey, mode: 'auto', value: 1,
+    previousExpected: 2, calibrationCommandSent: false, at: '2026-11-26T12:00:00.000Z' })],
+  ['a damaged completed reload', filterKey => ({ authority: 'operator_confirmed_reload_current', status: 'completed', intent: 'stale',
+    previousIntent: 'corrupt', previous: [], attempts: 'bad', firstAt: 'bad', serial, profileKey: 'p:other', profileTitle: 'Other', value: 1, at: '2026-11-26T12:00:00.000Z' })],
+];
+for (const [label, history] of knownHistory) {
+  test(`recognized history (${label}) never blocks a new recovery`, async () => {
+    const { saved, filter, filterKey } = await preparedReload('auto');
+    const prepared = structuredClone(saved);
+    prepared.lastRecovery = history(filterKey);
+    const h = harness({ saved: prepared }); h.current = 1; h.workflow = { profile: structuredClone(filter) }; await h.start();
+    try {
+      const review = (await h.view()).recovery;
+      assert.equal(review.available, true, 'ISSUE8_AUDIT_HISTORY: recognized history is not an unfinished attempt');
+      assert.equal(review.preparedProfileKey, null);
+      const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+      assert.equal(response.status, 200, 'ISSUE8_AUDIT_HISTORY: the new attempt replaces the recognized history');
+      const audit = h.stored().lastRecovery;
+      assert.equal(audit.authority, 'operator_confirmed_reload_current'); assert.equal(audit.status, 'completed');
+      assert.equal(audit.attempts, 1, 'the new attempt is audited from the current record, not the history');
+      assert.equal(audit.previousIntent.command, 2);
+      assert.equal(h.stored().pending, null); assert.equal(h.posts.length, 0);
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// A malformed non-null audit must not read as absent, and the persisted value must stay exactly as it was.
+for (const [label, value] of [['false', false], ['zero', 0], ['an empty string', ''], ['an array', []]]) {
+  test(`a retained audit stored as ${label} fails closed and is never rewritten`, async () => {
+    const { saved, filter } = await preparedReload('auto');
+    const prepared = structuredClone(saved);
+    prepared.lastRecovery = value;
+    const h = harness({ saved: prepared }); h.current = 1; h.workflow = { profile: structuredClone(filter) }; await h.start();
+    try {
+      assert.equal(h.status().held, 'unresolved_write_intent');
+      const review = (await h.view()).recovery;
+      assert.equal(review.available, false, 'ISSUE8_AUDIT_SHAPE: a malformed audit is not absent');
+      assert.equal(review.reason, 'prepared_profile_mismatch');
+      const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+      const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+      assert.equal(response.status, 409, 'ISSUE8_AUDIT_SHAPE: a malformed audit is never rebuilt');
+      assert.deepEqual(h.stored(), before);
+      assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+      assert.deepEqual(h.stored().lastRecovery, value, 'ISSUE8_AUDIT_SHAPE: the raw value is left as persisted');
+      assert.ok(h.stored().pending);
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// A prepared attempt whose authority was damaged to a value a history record uses, and whose status did not survive,
+// must not be mistaken for that history: the reload-only markers say it is an attempt.
+for (const [label, corrupt] of [
+  ['a legacy Manual authority with the status lost', audit => { audit.authority = 'operator_confirmed_manual'; delete audit.status; }],
+  ['a legacy Manual authority with an unreadable status', audit => { audit.authority = 'operator_confirmed_manual'; audit.status = 'interrupted'; }],
+  ['an accepted-current authority with the status lost', audit => { audit.authority = 'operator_accepted_current'; delete audit.status; }],
+]) {
+  test(`a prepared attempt demoted to ${label} is not recognized history`, async () => {
+    const { saved, filter } = await preparedReload('auto');
+    const prepared = structuredClone(saved);
+    corrupt(prepared.lastRecovery);
+    const h = harness({ saved: prepared }); h.current = 2; h.workflow = { profile: structuredClone(filter) }; await h.start();
+    try {
+      const review = (await h.view()).recovery;
+      assert.equal(review.available, true, 'the prepared profile is still reviewed');
+      const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+      const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' }), body = JSON.parse(response.body);
+      assert.equal(response.status, 409, 'ISSUE8_AUDIT_SHAPE: surviving reload markers mean this is not history');
+      assert.equal(body.error, 'invalid_recovery_audit');
+      assert.notEqual(body.saved, true);
+      assert.deepEqual(h.stored(), before, 'ISSUE8_AUDIT_SHAPE: nothing is durably rewritten');
+      assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+      assert.deepEqual(h.stored().lastRecovery, prepared.lastRecovery, 'ISSUE8_AUDIT_SHAPE: the raw audit is preserved');
+      assert.ok(h.stored().pending, 'ISSUE8_AUDIT_SHAPE: the retained intent is not consumed');
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// A pause that ends with no intent of its own must not replace a retained or unrecognizable audit: that state is
+// corrupt, so it fails closed instead of routing a no-intent resume over it.
+for (const [action, pause] of [
+  ['accept_current', async h => {
+    h.current = 1.25;
+    assert.equal((await h.mode('manual', 2)).status, 503, 'the outside change pauses the plugin');
+    assert.equal(h.status().held, 'external_change_detected');
+  }],
+  ['retry_read', async h => { assert.equal(h.status().held, 'enable_only_while_idle'); }],
+]) {
+  test(`a ${action} resume never replaces a retained audit when the intent is gone`, async () => {
+    const { saved, filter } = await preparedReload('auto');
+    const prepared = structuredClone(saved);
+    prepared.pending = null; // the retained attempt survived, its intent did not
+    const h = harness({ saved: prepared });
+    h.current = 1; h.workflow = { profile: structuredClone(filter) };
+    if (action === 'retry_read') h.state = 'espresso';
+    await h.start();
+    try {
+      h.state = 'idle';
+      await pause(h);
+      const review = (await h.view()).recovery;
+      if (action === 'accept_current') assert.equal(review.action, 'accept_current', 'the review has no intent to work from');
+      const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+      const response = await h.recover(action === 'accept_current'
+        ? { action, confirmCurrent: true, context: review.context, profileKey: review.profileKey, value: review.value }
+        : { action, context: h.status().context, profileKey: h.status().profile ? h.status().profile.key : null });
+      assert.equal(response.status, 409, 'ISSUE8_RESUME_AUDIT: a retained audit is never replaced by a resume');
+      assert.notEqual(JSON.parse(response.body).saved, true);
+      assert.deepEqual(h.stored(), before, 'ISSUE8_RESUME_AUDIT: nothing is durably rewritten');
+      assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posted);
+      assert.deepEqual(h.stored().lastRecovery, prepared.lastRecovery, 'ISSUE8_RESUME_AUDIT: the audit is preserved');
+      assert.ok(h.status().held, 'ISSUE8_RESUME_AUDIT: the pause stays');
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// An earlier consent is bound to the observed context, not to the number on the machine: it cannot be replayed
+// while the review reports that the prepared attempt belongs to another profile, nor after returning to its profile.
+test('a prepared-profile review ends the earlier consent even after the profile returns', async () => {
+  const { saved, filter, filterKey } = await preparedReload('auto');
+  const dflow = { title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour', pressure: 6 }] };
+  const h = harness({ saved }); h.current = 1; h.workflow = { profile: structuredClone(filter) }; await h.start();
+  try {
+    const first = (await h.view()).recovery;
+    assert.equal(first.available, true); assert.equal(first.profileKey, filterKey);
+    const consent = { ...recoveryBody(first), action: 'reload_current' };
+    await h.select(dflow);
+    const elsewhere = (await h.view()).recovery;
+    assert.equal(elsewhere.available, false, 'ISSUE8_STALE_PREPARED_CONSENT: the review says unavailable now');
+    assert.equal(elsewhere.reason, 'prepared_profile_mismatch');
+    const before = h.stored(), posted = h.posts.length;
+    assert.equal((await h.recover(consent)).status, 409, 'ISSUE8_STALE_PREPARED_CONSENT: the old consent is void');
+    assert.deepEqual(h.stored(), before); assert.equal(h.posts.length, posted);
+    await h.select(filter);
+    const back = (await h.view()).recovery;
+    assert.equal(back.available, true); assert.notEqual(back.context, first.context);
+    assert.equal((await h.recover(consent)).status, 409, 'ISSUE8_STALE_PREPARED_CONSENT: a returned value is not a consent');
+    assert.deepEqual(h.stored(), before); assert.equal(h.posts.length, posted);
+    assert.equal((await h.recover({ ...recoveryBody(back), action: 'reload_current' })).status, 200);
+    assert.equal(h.posts.length, posted);
   } finally { h.plugin.onUnload(); }
 });
 
@@ -2718,12 +3157,15 @@ test('shots stored while paused are explicitly skipped and cannot replay into wr
     assert.equal(s.shotsSkippedWhilePaused.lastShotId, 'held');
     assert.equal(s.calibrationWritesAllowed, false);
     assert.deepEqual(h.stored().machines[machine], before.machines[machine],
-      'ISSUE8_SHOT_SKIP_EXPLICIT: a paused shot is neither learned nor consumed');
+      'ISSUE8_SHOT_SKIP_EXPLICIT: a paused shot is neither learned nor applied, and it is not yet durable separately');
     assert.equal(h.posts.length, posted, 'ISSUE8_SHOT_SKIP_EXPLICIT');
     assert.ok(h.status().held, 'ISSUE8_SHOT_SKIP_EXPLICIT: the pause is unchanged');
-    // Recovery fences the window: the same delayed shot cannot teach afterwards.
+    // Recovery fences the window: the same delayed shot cannot teach afterwards, and the acknowledged resume
+    // carries its exclusion durably.
     const review = (await h.view()).recovery;
     assert.equal((await h.recover({ ...recoveryBody(review), action: 'reload_current' })).status, 200);
+    assert.equal(h.stored().machines[machine].consumed.includes('held'), true,
+      'ISSUE8_SHOT_FENCE: the acknowledged resume excludes the reported skip');
     await h.store('held');
     assert.equal(h.posts.length, posted, 'ISSUE8_SHOT_FENCE: a held shot cannot replay into a write');
     assert.ok(h.status().decisions.some(d => d.reason === 'old_or_duplicate_shot' && d.shotId === 'held'),
@@ -2736,6 +3178,571 @@ test('shots stored while paused are explicitly skipped and cannot replay into wr
     assert.equal(h.posts.length, posted, 'ISSUE8_SHOT_FENCE: the estimate equals the kept value');
     assert.ok(h.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'fresh'),
       'ISSUE8_SHOT_FENCE: new shots are evaluated again once calibration resumes');
+  } finally { h.plugin.onUnload(); }
+});
+
+// A shot recorded after the recovery captured its cutoff and after the retained history fence: only a durable
+// exclusion of the reported skip can keep it from teaching Auto.
+function lateShot(id, multiplier, program, later = 60000) {
+  const at = Math.max(Date.now(), Date.parse('2026-11-26T12:00:00.000Z')) + later;
+  const late = shot(id, multiplier);
+  late.timestamp = new Date(at).toISOString();
+  late.workflow.profile = structuredClone(program);
+  return late;
+}
+
+// P2, verbatim: every shot reported as skipped during the pause must stay excluded for the whole paused interval --
+// including one delivered while a recovery acknowledgement is deliberately held open, and including when the resume
+// is restarted from the state it acknowledged. The pause may not end before the write that carries the exclusion is
+// acknowledged, so the three windows below are driven by real held acknowledgements.
+function holdAck(h, offset) {
+  h.holdAckAt = h.storageAttempts + offset;
+  return { await: () => h.waitAck(), release: () => { h.holdAckAt = null; h.releaseAck(); } };
+}
+const skipWindows = [
+  ['the held preparation acknowledgement', h => {
+    const gate = holdAck(h, 1); let injected = null;
+    return { await: gate.await, inject: () => { injected = h.store('late'); }, release: gate.release, event: () => injected };
+  }],
+  ['the held completion acknowledgement', h => {
+    const gate = holdAck(h, 2); let injected = null;
+    return { await: gate.await, inject: () => { injected = h.store('late'); }, release: gate.release, event: () => injected };
+  }],
+  ['the context read after the last acknowledgement', h => {
+    const gate = holdAck(h, 2); let injected = null;
+    return { await: gate.await, inject: () => {
+      h.hook = u => { if (!injected && u.pathname.endsWith('/machine/info')) { h.hook = null; injected = h.store('late'); } };
+    }, release: gate.release, event: () => injected };
+  }],
+];
+
+for (const [label, arm] of skipWindows) {
+  test(`a shot skipped during ${label} cannot teach Auto, in this process or after a restart`, async () => {
+    const { h, filter, filterKey } = await reloadHold('auto');
+    try {
+      const machine = 's:' + serial, posted = h.posts.length;
+      const late = lateShot('late', 1.6, filter);
+      h.shots.push(late);
+      const pause = arm(h), review = (await h.view()).recovery;
+      assert.equal(review.available, true);
+      const response = h.recover({ ...recoveryBody(review), action: 'reload_current' }); // deliberately not awaited
+      let answered = null; response.then(answer => { answered = answer; });
+      await pause.await();
+      assert.ok(h.status().held, 'ISSUE8_HELD_ACK: the recovery is still waiting for its own write');
+      assert.equal(h.status().calibrationWritesAllowed, false);
+      pause.inject(); // the shot event and its returned promise are deliberately not awaited before the checkpoint
+      // Hold the acknowledgement of the write that would durably exclude the skipped shot while resuming.
+      h.holdAckWhere = data => !!(data && data.pending === null && data.machines && data.machines[machine] &&
+        data.machines[machine].consumed && data.machines[machine].consumed.includes('late'));
+      pause.release();
+      await h.settle();
+      assert.equal(answered, null,
+        'ISSUE8_RESUME_EXCLUSION_DURABLE: the recovery must not report success before the exclusion is acknowledged');
+      h.holdAckWhere = null; h.releaseAck();
+      const settledResponse = await response;
+      assert.equal(settledResponse.status, 200, 'the pause ends once that write is acknowledged');
+      assert.ok(h.status().decisions.some(d => d.reason === 'shot_skipped_while_paused' && d.shotId === 'late'),
+        'ISSUE8_PAUSED_SHOT_REPORTED: the paused shot is reported as skipped');
+      // Checkpoint at the moment success is reported: the durable state already excludes the whole paused interval.
+      const settled = h.stored(), record = structuredClone(settled.machines[machine]);
+      assert.equal(record.consumed.includes('late'), true,
+        'ISSUE8_RESUME_EXCLUSION_DURABLE: the resume snapshot carries the exclusion');
+      assert.equal(record.highWater < Date.parse(late.timestamp), true,
+        'ISSUE8_RESUME_EXCLUSION_DURABLE: the history fence cannot reject this shot');
+      assert.equal(Date.parse(late.timestamp) > record.recoveryCutoff, true,
+        'ISSUE8_RESUME_EXCLUSION_DURABLE: the recovery cutoff cannot reject this shot either');
+      assert.equal(h.posts.length, posted, 'ISSUE8_PAUSED_SHOT_REPLAY: a skipped shot is not applied');
+      // A restart from exactly that durable state must not learn from the replayed event, and a realistic host
+      // history (the paused shot is the newest entry) must not change that.
+      const restart = harness({ saved: settled, shots: h.shots });
+      restart.history = [{ timestamp: late.timestamp }];
+      restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+      try {
+        assert.equal(restart.status().held, null);
+        await restart.store('late');
+        assert.equal(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'late'), false,
+          'ISSUE8_RESUME_EXCLUSION_DURABLE: a restart from the acknowledged resume never learns the skipped shot');
+        assert.equal(restart.posts.length, 0, 'ISSUE8_RESUME_EXCLUSION_DURABLE: no calibration command after a restart');
+        assert.deepEqual(restart.stored().machines[machine].programs, record.programs,
+          'ISSUE8_RESUME_EXCLUSION_DURABLE: no estimator or target write after a restart');
+        // An adjacent, genuinely new shot still teaches: the exclusion is not a blanket reject-all.
+        const fresh = lateShot('fresh', 2, filter, 120000);
+        restart.shots.push(fresh); await restart.store('fresh');
+        assert.ok(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'fresh'),
+          'ISSUE8_PAUSED_SHOT_ADJACENT: a genuinely new shot still teaches Auto');
+        assert.notEqual(restart.stored().machines[machine].programs[filterKey].target, record.programs[filterKey].target);
+      } finally { restart.plugin.onUnload(); }
+      const injected = pause.event();
+      if (injected) await injected;
+      // The same durable event delivered again in this process is still refused.
+      await h.store('late');
+      assert.equal(h.posts.length, posted, 'ISSUE8_PAUSED_SHOT_REPLAY: the replay sends no calibration command');
+      assert.ok(h.status().decisions.some(d => d.reason === 'old_or_duplicate_shot' && d.shotId === 'late'));
+      assert.equal(h.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'late'), false);
+      assert.deepEqual(h.stored().machines[machine], record, 'ISSUE8_PAUSED_SHOT_REPLAY: no learning or calibration write');
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// Every wait the resume adds is a window in which the workflow, the value, the machine state, the enable setting or
+// the controller itself can move. The pause may only be cleared in the same synchronous step that confirmed the last
+// exclusion was acknowledged AND that nothing moved while it was being acknowledged.
+const exclusionWaitChanges = [
+  ['the workflow moves to another profile', h => {
+    h.workflow = { profile: { title: 'Moved during the write', version: '1', steps: [{ name: 'pour', pressure: 9 }] } };
+  }],
+  ['the machine value moves', h => { h.current = 1.25; }],
+  ['the machine becomes busy', h => { h.state = 'espresso'; }],
+  ['calibration is switched off', h => { h.plugin.onLoad({ Enabled: false, ExpectedSerial: serial }); }],
+];
+
+// Holds the acknowledgement of the write that carries the skipped shot, after the skip is deliberately observed
+// during the completion acknowledgement, so that one more write is required before the pause can end.
+async function holdExclusionWrite(h, machine, id) {
+  const base = h.storageAttempts;
+  h.holdAckAt = base + 2; // the completion acknowledgement
+  const gate = { event: null };
+  gate.upToCompletion = () => h.waitAck();
+  gate.armExclusion = async function () {
+    gate.event = h.store(id);
+    h.holdAckWhere = data => !!(data && data.pending === null && data.machines && data.machines[machine] &&
+      data.machines[machine].consumed && data.machines[machine].consumed.includes(id));
+    h.holdAckAt = null; h.releaseAck();
+    await h.waitAck();
+  };
+  gate.release = function () { h.holdAckWhere = null; h.releaseAck(); };
+  return gate;
+}
+
+for (const [label, change] of exclusionWaitChanges) {
+  test(`a recovery is not resumed when ${label} while the exclusion is being acknowledged`, async () => {
+    const { h, filter } = await reloadHold('auto');
+    try {
+      const machine = 's:' + serial, posted = h.posts.length;
+      const late = lateShot('late', 1.6, filter);
+      h.shots.push(late);
+      const exclusion = await holdExclusionWrite(h, machine, 'late');
+      const review = (await h.view()).recovery;
+      const response = h.recover({ ...recoveryBody(review), action: 'reload_current' }); // deliberately not awaited
+      let answered = null; response.then(answer => { answered = answer; });
+      await exclusion.upToCompletion();
+      await exclusion.armExclusion();
+      assert.ok(h.status().held, 'ISSUE8_EXCLUSION_WAIT: the pause is still the authority');
+      change(h);
+      exclusion.release();
+      await h.settle();
+      assert.ok(answered, 'ISSUE8_EXCLUSION_WAIT: the recovery answered');
+      assert.equal(answered.status, 409, 'ISSUE8_EXCLUSION_WAIT: a change during the added wait is revalidated');
+      assert.equal(JSON.parse(answered.body).saved, undefined);
+      assert.ok(h.status().held, 'ISSUE8_EXCLUSION_WAIT: the pause stays');
+      assert.equal(h.status().calibrationWritesAllowed, false);
+      assert.equal(h.posts.length, posted, 'ISSUE8_EXCLUSION_WAIT: no calibration command');
+      await exclusion.event;
+      // The failed attempt leaves a fail-closed durable state; a restart holds and never learns the skipped shot.
+      const restart = harness({ saved: h.acked(), shots: h.shots });
+      restart.history = [{ timestamp: late.timestamp }];
+      restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+      try {
+        assert.ok(restart.status().held, 'ISSUE8_EXCLUSION_WAIT: a restart of the failed attempt stays paused');
+        const beforeReplay = structuredClone(restart.stored().machines[machine]);
+        await restart.store('late');
+        assert.equal(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'late'), false,
+          'ISSUE8_EXCLUSION_WAIT: the replay never teaches');
+        assert.equal(restart.posts.length, 0, 'ISSUE8_EXCLUSION_WAIT: no calibration command after a restart');
+        assert.deepEqual(restart.stored().machines[machine], beforeReplay);
+      } finally { restart.plugin.onUnload(); }
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// A further skip observed while the exclusion write waits must be excluded too, before the pause can end.
+test('a skip observed while the exclusion is being acknowledged is excluded before the resume', async () => {
+  const { h, filter } = await reloadHold('auto');
+  try {
+    const machine = 's:' + serial, posted = h.posts.length;
+    const late = lateShot('late', 1.6, filter), second = lateShot('late2', 1.7, filter, 90000);
+    h.shots.push(late, second);
+    const exclusion = await holdExclusionWrite(h, machine, 'late');
+    const review = (await h.view()).recovery;
+    const response = h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    await exclusion.upToCompletion();
+    await exclusion.armExclusion();
+    // The second skip is delivered in the acknowledgement hook of the exclusion write itself: after that write is
+    // acknowledged and before the controller continues, the tightest window a host can produce.
+    let again = null;
+    h.ackHook = () => { h.ackHook = null; again = h.store('late2'); };
+    exclusion.release();
+    const answered = await response;
+    assert.equal(answered.status, 200, 'the pause ends once every reported skip is acknowledged');
+    await exclusion.event; await again;
+    const settled = h.acked(), record = structuredClone(settled.machines[machine]);
+    assert.equal(record.consumed.includes('late'), true, 'ISSUE8_EXCLUSION_WAIT: the first skip is durable');
+    assert.equal(record.consumed.includes('late2'), true,
+      'ISSUE8_EXCLUSION_WAIT: a skip observed during the exclusion write is durable before the resume');
+    assert.equal(h.posts.length, posted);
+    const restart = harness({ saved: settled, shots: h.shots });
+    restart.history = [{ timestamp: second.timestamp }];
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      await restart.store('late'); await restart.store('late2');
+      assert.equal(restart.status().decisions.some(d => d.reason === 'new_target'), false,
+        'ISSUE8_EXCLUSION_WAIT: neither replayed skip teaches after a restart');
+      assert.equal(restart.posts.length, 0);
+      assert.deepEqual(restart.stored().machines[machine].programs, record.programs);
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
+// Unloading while the exclusion write waits must never report success, and the state the host acknowledged must stay
+// fail-closed for a restart.
+test('an unload while the exclusion is being acknowledged never reports success', async () => {
+  const { h, filter } = await reloadHold('auto');
+  const machine = 's:' + serial, posted = h.posts.length;
+  const late = lateShot('late', 1.6, filter);
+  h.shots.push(late);
+  try {
+    const exclusion = await holdExclusionWrite(h, machine, 'late');
+    const review = (await h.view()).recovery;
+    const response = h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    let answered = null; response.then(answer => { answered = answer; });
+    await exclusion.upToCompletion();
+    await exclusion.armExclusion();
+    // The exclusion write has been handed to the host but not acknowledged. If the host persisted it, a restart must
+    // not learn from the replayed skip; if it did not, that event's storage update was never acknowledged -- the
+    // documented hard-kill window of the bounded contract, not a silent success.
+    const handedOver = h.stored();
+    h.plugin.onUnload();
+    exclusion.release();
+    await h.settle();
+    assert.ok(answered, 'ISSUE8_EXCLUSION_UNLOAD: the request answered');
+    assert.ok(answered.status >= 400, 'ISSUE8_EXCLUSION_UNLOAD: an unloaded controller never reports success');
+    assert.notEqual(JSON.parse(answered.body).saved, true);
+    assert.equal(h.status().stopped, true);
+    assert.equal(h.posts.length, posted);
+    await exclusion.event.catch(() => {});
+    assert.equal(handedOver.machines[machine].consumed.includes('late'), true,
+      'ISSUE8_EXCLUSION_UNLOAD: the write in flight already carries the skip');
+    const restart = harness({ saved: handedOver, shots: h.shots });
+    restart.history = [{ timestamp: late.timestamp }];
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      await restart.store('late');
+      assert.equal(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'late'), false,
+        'ISSUE8_EXCLUSION_UNLOAD: the replayed skip never teaches');
+      assert.equal(restart.posts.length, 0);
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
+// A missing acknowledgement of the exclusion write is an ordinary storage failure: no success, the retained intent
+// stays, and a restart from the persisted state neither resumes nor learns the skipped shot.
+test('a missing exclusion acknowledgement keeps the pause and the retained intent', async () => {
+  const { h, filter } = await reloadHold('auto', { ackAt: -1 }); // short acknowledgement deadline, every write acked
+  try {
+    const machine = 's:' + serial, posted = h.posts.length;
+    const late = lateShot('late', 1.6, filter);
+    h.shots.push(late);
+    const base = h.storageAttempts;
+    h.holdAckAt = base + 2;
+    const review = (await h.view()).recovery;
+    const response = h.recover({ ...recoveryBody(review), action: 'reload_current' }); // deliberately not awaited
+    await h.waitAck();
+    const injected = h.store('late');
+    // The exclusion write is issued but its acknowledgement never arrives: the controller must time out and fail closed.
+    h.holdAckWhere = data => !!(data && data.pending === null && data.machines && data.machines[machine] &&
+      data.machines[machine].consumed && data.machines[machine].consumed.includes('late'));
+    h.holdAckAt = null; h.releaseAck();
+    const answered = await response;
+    assert.ok(answered.status >= 400, 'ISSUE8_EXCLUSION_ACK_LOST: the recovery never reports success');
+    assert.notEqual(JSON.parse(answered.body).saved, true);
+    assert.ok(h.status().held, 'ISSUE8_EXCLUSION_ACK_LOST: the pause stays');
+    assert.equal(h.status().calibrationWritesAllowed, false);
+    assert.equal(h.posts.length, posted);
+    await injected.catch(() => {});
+    const restart = harness({ saved: h.acked(), shots: h.shots });
+    restart.history = [{ timestamp: late.timestamp }];
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      assert.ok(restart.status().held, 'ISSUE8_EXCLUSION_ACK_LOST: a restart of the persisted state stays paused');
+      await restart.store('late');
+      assert.equal(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'late'), false);
+      assert.equal(restart.posts.length, 0);
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
+// The crash window that cannot be closed is the host write itself, so the snapshot that resumes must already carry
+// the exclusion: a skip observed before that snapshot is written is part of it, not a later follow-up write.
+test('a skip observed before the resume snapshot is already part of that snapshot', async () => {
+  const { h, filter } = await reloadHold('auto');
+  try {
+    const machine = 's:' + serial, posted = h.posts.length;
+    const late = lateShot('late', 1.6, filter);
+    h.shots.push(late);
+    const base = h.storageAttempts;
+    h.holdAckAt = base + 1; // the preparation acknowledgement
+    const review = (await h.view()).recovery;
+    const response = h.recover({ ...recoveryBody(review), action: 'reload_current' }); // deliberately not awaited
+    await h.waitAck();
+    const injected = h.store('late');
+    h.holdAckAt = base + 2; // and the resume snapshot itself is never acknowledged: the crash window
+    h.releaseAck();
+    await h.waitAck();
+    assert.ok(h.status().held, 'ISSUE8_RESUME_SNAPSHOT: the controller never resumed');
+    const crashed = h.stored(), record = structuredClone(crashed.machines[machine]);
+    assert.equal(record.consumed.includes('late'), true,
+      'ISSUE8_RESUME_SNAPSHOT: the resume snapshot already excludes the reported skip');
+    assert.equal(h.posts.length, posted);
+    const restart = harness({ saved: crashed, shots: h.shots });
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      await restart.store('late');
+      assert.equal(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'late'), false,
+        'ISSUE8_RESUME_SNAPSHOT: a restart of that snapshot never learns the skipped shot');
+      assert.equal(restart.posts.length, 0, 'ISSUE8_RESUME_SNAPSHOT: no calibration command');
+      assert.deepEqual(restart.stored().machines[machine].programs, record.programs);
+    } finally { restart.plugin.onUnload(); }
+    await injected; h.releaseAck(); await response;
+  } finally { h.plugin.onUnload(); }
+});
+
+// The same rule on the resume that carries no retained intent: an accepted outside value is only kept if the
+// snapshot that also excludes the paused-interval skips is acknowledged.
+test('an accepted outside value is not kept when the exclusion cannot be written', async () => {
+  const h = harness(); await h.start(); await h.mode('manual', 2);
+  h.current = .95;
+  assert.equal((await h.mode('manual', 2)).status, 503, 'the outside edit pauses the plugin');
+  try {
+    const machine = 's:' + serial, posted = h.posts.length;
+    const late = lateShot('late', 1.6, profile);
+    h.shots.push(late);
+    const base = h.storageAttempts;
+    h.holdAckAt = base + 1; // the resume snapshot
+    const review = (await h.view()).recovery;
+    assert.equal(review.action, 'accept_current'); assert.equal(review.available, true);
+    const response = h.recover({ action: 'accept_current', confirmCurrent: true, context: review.context,
+      profileKey: review.profileKey, value: review.value }); // deliberately not awaited
+    await h.waitAck();
+    const injected = h.store('late');
+    h.failStorageAt = base + 2; // the write that must carry the exclusion of the paused interval
+    h.holdAckAt = null; h.releaseAck();
+    const answered = await response;
+    assert.ok(answered.status >= 400, 'ISSUE8_RESUME_EXCLUSION_FAILURE: the accepted value is never kept');
+    assert.notEqual(JSON.parse(answered.body).saved, true);
+    assert.ok(h.status().held, 'ISSUE8_RESUME_EXCLUSION_FAILURE: the pause stays');
+    assert.equal(h.status().calibrationWritesAllowed, false);
+    const durable = h.stored();
+    assert.equal(durable.machines[machine].overrides['t:Trial'], 2, 'ISSUE8_RESUME_EXCLUSION_FAILURE: the paused choice is unchanged');
+    assert.equal(durable.machines[machine].expected, 2);
+    assert.equal(h.posts.length, posted);
+    await injected;
+    const restart = harness({ saved: durable, shots: h.shots });
+    restart.current = .95; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      assert.ok(restart.status().held, 'ISSUE8_RESUME_EXCLUSION_FAILURE: a restart stays paused');
+      const beforeReplay = structuredClone(restart.stored().machines[machine]);
+      await restart.store('late');
+      assert.equal(restart.status().decisions.some(d => d.reason === 'new_target'), false);
+      assert.equal(restart.posts.length, 0);
+      assert.deepEqual(restart.stored().machines[machine], beforeReplay);
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
+// An aborted recovery must keep the pause, the retained intent and the reported skip: nothing resumes, and after a
+// restart the same held state still reports the replayed shot as skipped instead of learning from it.
+test('a recovery aborted during the completion acknowledgement keeps the pause and the retained intent', async () => {
+  const { h, filter } = await crossProfileHold();
+  try {
+    const machine = 's:' + serial, posted = h.posts.length;
+    const late = lateShot('late', 1.6, filter);
+    h.shots.push(late);
+    const base = h.storageAttempts, postedRecord = structuredClone(h.stored().machines[machine]);
+    h.holdAckAt = base + 2; // the completion acknowledgement
+    const review = (await h.view()).recovery;
+    const response = h.recover({ ...recoveryBody(review), action: 'reload_current' }); // deliberately not awaited
+    await h.waitAck();
+    const injected = h.store('late');
+    // The workflow moves on while that write is acknowledged: the recovery must abort instead of resuming.
+    let acks = 0;
+    h.ackHook = () => { if (++acks === 1) { h.ackHook = null; h.hook = u => { if (u.pathname.endsWith('/workflow')) h.workflow = { profile: structuredClone(filter) }; }; } };
+    h.holdAckAt = null; h.releaseAck();
+    const answered = await response;
+    assert.equal(answered.status, 409, 'ISSUE8_ABORTED_RECOVERY: an aborted recovery never reports success');
+    assert.ok(h.status().held, 'ISSUE8_ABORTED_RECOVERY: the pause stays');
+    assert.ok(h.stored().pending, 'ISSUE8_ABORTED_RECOVERY: the retained intent stays durable');
+    assert.equal(h.stored().lastRecovery.status, 'prepared');
+    assert.equal(h.posts.length, posted, 'ISSUE8_ABORTED_RECOVERY: no calibration command');
+    await injected;
+    const restart = harness({ saved: h.stored(), shots: h.shots });
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      assert.ok(restart.status().held, 'ISSUE8_ABORTED_RECOVERY: a restart of the aborted state stays paused');
+      assert.equal(restart.status().calibrationWritesAllowed, false);
+      const beforeReplay = structuredClone(restart.stored().machines[machine]);
+      await restart.store('late');
+      assert.ok(restart.status().decisions.some(d => d.reason === 'shot_skipped_while_paused' && d.shotId === 'late'));
+      assert.equal(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'late'), false);
+      assert.equal(restart.posts.length, 0, 'ISSUE8_ABORTED_RECOVERY: no calibration command after a restart');
+      assert.deepEqual(restart.stored().machines[machine], beforeReplay);
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
+// The exclusion of the paused interval is part of the resume snapshot: if that write cannot be acknowledged the
+// recovery must not report success, and the pause with its retained intent stays authoritative.
+test('a resume whose exclusion cannot be written keeps the pause and the retained intent', async () => {
+  const { h, filter } = await reloadHold('auto');
+  try {
+    const machine = 's:' + serial, posted = h.posts.length;
+    const late = lateShot('late', 1.6, filter);
+    h.shots.push(late);
+    const base = h.storageAttempts;
+    h.holdAckAt = base + 2; // the completion acknowledgement: the skip is observed after that snapshot
+    const review = (await h.view()).recovery;
+    const response = h.recover({ ...recoveryBody(review), action: 'reload_current' }); // deliberately not awaited
+    await h.waitAck();
+    const injected = h.store('late');
+    h.failStorageAt = base + 3; // the write that must carry the exclusion of the paused interval
+    h.holdAckAt = null; h.releaseAck();
+    const answered = await response;
+    assert.ok(answered.status >= 400, 'ISSUE8_EXCLUSION_WRITE_FAILURE: the recovery never reports success');
+    assert.notEqual(JSON.parse(answered.body).saved, true);
+    assert.ok(h.status().held, 'ISSUE8_EXCLUSION_WRITE_FAILURE: the pause stays');
+    assert.equal(h.status().calibrationWritesAllowed, false);
+    assert.ok(h.stored().pending, 'ISSUE8_EXCLUSION_WRITE_FAILURE: the retained intent stays durable');
+    assert.equal(h.posts.length, posted, 'ISSUE8_EXCLUSION_WRITE_FAILURE: no calibration command');
+    await injected;
+    const restart = harness({ saved: h.stored(), shots: h.shots });
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      assert.equal(restart.status().held, 'unresolved_write_intent', 'ISSUE8_EXCLUSION_WRITE_FAILURE: fail closed');
+      const beforeReplay = structuredClone(restart.stored().machines[machine]);
+      await restart.store('late');
+      assert.equal(restart.status().decisions.some(d => d.reason === 'new_target'), false);
+      assert.equal(restart.posts.length, 0);
+      assert.deepEqual(restart.stored().machines[machine], beforeReplay);
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
+// Delivers a shot exactly while the resume snapshot is being read back, after its acknowledgement.
+function injectDuringPostAckRead(h, id) {
+  let injected = null;
+  h.ackHook = () => {
+    h.ackHook = null;
+    h.hook = u => { if (!injected && u.pathname.endsWith('/machine/info')) { h.hook = null; injected = h.store(id); } };
+  };
+  return () => injected;
+}
+
+// A pause that ends without a retained intent, for the two actions that resume one.
+async function resumePause(action) {
+  if (action === 'retry_read') {
+    const h = harness(); h.state = 'espresso';
+    await h.start();
+    assert.equal(h.status().held, 'enable_only_while_idle');
+    h.state = 'idle';
+    return h;
+  }
+  const h = harness();
+  await h.start();
+  h.current = .95;
+  await h.store('new'); // the shot observes the outside change and pauses an Automatic profile
+  assert.equal(h.status().held, 'external_change_detected');
+  return h;
+}
+
+// P2 panel: a skip delivered while the resume snapshot is read back must be acknowledged before success is reported,
+// otherwise the acknowledged state omits it although the resume succeeded.
+for (const action of ['accept_current', 'retry_read']) {
+  test(`a skip delivered while the ${action} resume is read back is acknowledged before success`, async () => {
+    const h = await resumePause(action);
+    try {
+      const machine = 's:' + serial, posted = h.posts.length;
+      const late = lateShot('late', 1.6, profile);
+      h.shots.push(late);
+      const injected = injectDuringPostAckRead(h, 'late');
+      const review = (await h.view()).recovery;
+      const body = action === 'accept_current'
+        ? { action, confirmCurrent: true, context: review.context, profileKey: review.profileKey, value: review.value }
+        : { action, context: h.status().context, profileKey: h.status().profile ? h.status().profile.key : null };
+      if (action === 'accept_current') { assert.equal(review.action, action); assert.equal(review.available, true); }
+      const response = await h.recover(body);
+      assert.equal(response.status, 200, 'the pause ends');
+      assert.ok(injected(), 'ISSUE8_RESUME_POST_READ: the shot landed inside the read-back of the resume snapshot');
+      await injected();
+      const acknowledged = h.acked();
+      assert.equal(acknowledged.machines[machine].consumed.includes('late'), true,
+        'ISSUE8_RESUME_POST_READ: the acknowledged state carries the skip observed during the read-back');
+      assert.equal(acknowledged.pending, null);
+      assert.equal(h.posts.length, posted, 'ISSUE8_RESUME_POST_READ: no calibration command');
+      // Restart from that acknowledged state with no usable history: only the ledger can reject the replay.
+      const restart = harness({ saved: acknowledged, shots: h.shots });
+      restart.history = [];
+      restart.current = h.current; restart.workflow = structuredClone(h.workflow); await restart.start();
+      try {
+        assert.equal(restart.status().held, null);
+        const record = restart.status().machines[machine];
+        assert.equal(record.consumed.includes('late'), true);
+        assert.equal(Date.parse(late.timestamp) > record.highWater, true, 'ISSUE8_RESUME_POST_READ: beyond the persisted fence');
+        assert.equal(Date.parse(late.timestamp) > record.recoveryCutoff, true, 'ISSUE8_RESUME_POST_READ: beyond the persisted cutoff');
+        const beforeReplay = structuredClone(restart.stored().machines[machine]);
+        await restart.store('late');
+        assert.ok(restart.status().decisions.some(d => d.reason === 'old_or_duplicate_shot' && d.shotId === 'late'),
+          'ISSUE8_RESUME_POST_READ: the ledger rejects the replay');
+        assert.equal(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'late'), false);
+        assert.equal(restart.posts.length, 0);
+        assert.deepEqual(restart.stored().machines[machine], beforeReplay, 'ISSUE8_RESUME_POST_READ: no fit, target or program write');
+        const fresh = lateShot('fresh', 2, profile, 180000);
+        restart.shots.push(fresh); await restart.store('fresh');
+        assert.ok(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'fresh'),
+          'ISSUE8_RESUME_POST_READ: a genuinely new shot still learns');
+      } finally { restart.plugin.onUnload(); }
+    } finally { h.plugin.onUnload(); }
+  });
+}
+
+// Isolated ledger restart: the actual acknowledged snapshot is untouched, the host returns no history at all, and the
+// replay is timestamped beyond every persisted fence, so only the persisted consumed ledger can reject it.
+test('the acknowledged exclusion alone rejects a replay after a restart with no usable history', async () => {
+  const { h, filter, filterKey } = await reloadHold('auto');
+  try {
+    const machine = 's:' + serial, posted = h.posts.length;
+    const late = lateShot('late', 1.6, filter);
+    h.shots.push(late);
+    const exclusion = await holdExclusionWrite(h, machine, 'late');
+    const review = (await h.view()).recovery;
+    const response = h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    await exclusion.upToCompletion();
+    await exclusion.armExclusion();
+    exclusion.release();
+    assert.equal((await response).status, 200);
+    await exclusion.event;
+    const acknowledged = h.acked(), record = structuredClone(acknowledged.machines[machine]);
+    assert.equal(h.posts.length, posted);
+    const restart = harness({ saved: acknowledged, shots: h.shots });
+    restart.history = []; // the host returns no shot history at startup
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      assert.equal(restart.status().held, null);
+      const persisted = restart.status().machines[machine];
+      assert.deepEqual(persisted.consumed, record.consumed, 'the acknowledged snapshot is unchanged');
+      assert.equal(Date.parse(late.timestamp) > persisted.highWater, true, 'ISSUE8_LEDGER_ONLY: beyond the persisted high-water mark');
+      assert.equal(Date.parse(late.timestamp) > persisted.recoveryCutoff, true, 'ISSUE8_LEDGER_ONLY: beyond the persisted cutoff');
+      const beforeReplay = structuredClone(restart.stored().machines[machine]);
+      await restart.store('late');
+      assert.ok(restart.status().decisions.some(d => d.reason === 'old_or_duplicate_shot' && d.shotId === 'late'),
+        'ISSUE8_LEDGER_ONLY: the consumed ledger alone rejects the replay');
+      assert.equal(restart.status().decisions.some(d => d.reason === 'new_target'), false);
+      assert.equal(restart.posts.length, 0, 'ISSUE8_LEDGER_ONLY: no calibration command');
+      assert.deepEqual(restart.stored().machines[machine], beforeReplay, 'ISSUE8_LEDGER_ONLY: no fit, target or program write');
+      const fresh = lateShot('fresh', 2, filter, 180000);
+      restart.shots.push(fresh); await restart.store('fresh');
+      assert.ok(restart.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'fresh'),
+        'ISSUE8_LEDGER_ONLY: a genuinely new shot still learns');
+      assert.notEqual(restart.stored().machines[machine].programs[filterKey].target, beforeReplay.programs[filterKey].target);
+    } finally { restart.plugin.onUnload(); }
   } finally { h.plugin.onUnload(); }
 });
 

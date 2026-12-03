@@ -290,7 +290,9 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       (r.action === 'accept_current' ? ' Confirm this machine and value to resume; no calibration command is sent.'
         : ' Confirm only after checking that the previous change has finished; no calibration command is sent.');
     var messages = { machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
-      wrong_machine: 'Connect the selected DE1 before reviewing recovery.' };
+      wrong_machine: 'Connect the selected DE1 before reviewing recovery.',
+      prepared_profile_mismatch: 'A recovery for ' + (r.preparedProfileTitle || 'another profile') + ' is already prepared. Select ' +
+        (r.preparedProfileTitle || 'that profile') + ' to finish it; nothing was changed here.' };
     return typeof messages[r.reason] === 'string' ? messages[r.reason] : 'Recovery is not available. Check the machine connection and support code; do not reset saved state.';
   }
   function model() {
@@ -622,7 +624,7 @@ function createPlugin(host) {
   var enabled = false, expectedSerial = '', boundModel = null, stopped = true, ready = false, hydrated = false, held = null;
   var generation = 0, activeKey = null, activeTitle = null, pending = null, waiting = null, retryQueued = false, lastRetry = 0, controlBusy = false;
   var chain = Promise.resolve(), decisions = [], db = empty(), readStops = [];
-  var skippedShots = { count: 0, lastShotId: null, lastAt: null };
+  var skippedShots = { count: 0, lastShotId: null, lastAt: null, ids: [] };
   var workflowCheck = null, workflowRevision = 0, recovering = false, recovery = null;
   var consentEpoch = 0, observed = null, consentedMode = null;
   var session = Date.now().toString(36) + '-' + Math.random().toString(36), revision = 0;
@@ -666,7 +668,7 @@ function createPlugin(host) {
     host.log('[auto-flow-cal] ' + JSON.stringify(result));
     ui.changed(reason);
   }
-  function hold(reason) { if (!held) skippedShots = { count: 0, lastShotId: null, lastAt: null }; held = reason; pending = null; note(reason); }
+  function hold(reason) { if (!held) skippedShots = { count: 0, lastShotId: null, lastAt: null, ids: [] }; held = reason; pending = null; note(reason); }
   function serialized(work) {
     chain = chain.then(work).catch(function (error) { if (!error.cancelledRead) hold(String(error.message || error)); });
     return chain;
@@ -944,6 +946,19 @@ function createPlugin(host) {
     try { await save(); } catch (error) { db.pending = durableIntent; throw error; }
     note('applied_verified', { shotId: p.shotId, kind: p.kind, target: p.target, previous: s.value, applied: command });
   }
+  // A shot reported as skipped while calibration is paused cannot teach Auto after an acknowledged recovery, whatever
+  // timestamp it carries: the ids of the whole pause travel with the snapshot that ends the pause, so the exclusion is
+  // part of the very write whose acknowledgement lets the controller resume. A write the host never acknowledges (a
+  // crash or unload in flight) is outside that guarantee, which is why the pause is kept unless it is acknowledged.
+  function mergeSkipped(record, dryRun) {
+    var m = record && record.machines['s:' + expectedSerial];
+    if (!m) return 0;
+    var added = 0;
+    skippedShots.ids.forEach(function (id) {
+      if (m.consumed.indexOf(id) < 0) { if (!dryRun) m.consumed.push(id); added++; }
+    });
+    return added;
+  }
   async function inspect(id, token) {
     if (!alive(token)) return;
     var full = await readWithRetry(function () { return get('/shots?ids=' + encodeURIComponent(id) + '&order=desc'); });
@@ -1095,6 +1110,9 @@ function createPlugin(host) {
   function resumeRequest(request, body) {
     var accept = body.action === 'accept_current', reviewed = recovery;
     if (accept && (body.confirmCurrent !== true || !grid(body.value))) return json(request, 400, { error: 'explicit_current_value_confirmation_required' });
+    // A retained or unrecognizable reload attempt owns the pause until it is finished explicitly: a resume that has no
+    // intent of its own must never replace its audit.
+    if (retainedAudit()) return json(request, 409, { error: 'invalid_recovery_audit', field: 'audit' });
     if ((accept ? !canReviewCurrent() : !canRetryRead()) || controlBusy || waiting || recovering || workflowCheck) {
       return json(request, 409, { error: 'recovery_unavailable' });
     }
@@ -1133,12 +1151,30 @@ function createPlugin(host) {
           if (reviewed.mode === 'manual') { m.overrides[manualKey(s.title)] = s.value; m.manual[manualKey(s.title)] = s.value; }
           else m.programs[s.key] = { target: s.value, applied: s.value };
         }
-        await save(prepared); db = prepared;
-        var after = await snapshot();
-        if (!matches(after)) {
-          if (!stopped && generation === token && after.key === s.key && after.value !== s.value) hold('calibration_value_review_required');
-          return;
+        // The snapshot that ends this pause carries every shot reported as skipped, and each added write is followed
+        // by another observation, so a change during that acknowledgement is never resumed over. A write that cannot
+        // be acknowledged restores the paused state instead of resuming into one that could learn from a skipped shot.
+        mergeSkipped(prepared);
+        var written = false; // an acknowledged snapshot that ends the pause already exists
+        try {
+          await save(prepared); written = true;
+          for (;;) {
+            if (mergeSkipped(prepared) > 0) { await save(prepared); continue; }
+            var after = await snapshot();
+            if (!matches(after)) {
+              if (!stopped && generation === token && after.key === s.key && after.value !== s.value) hold('calibration_value_review_required');
+              db = prepared; // the acknowledged record is left exactly as written, as before
+              return;
+            }
+            if (mergeSkipped(prepared, true) === 0) break;
+          }
+        } catch (error) {
+          // An exclusion write that cannot be acknowledged restores the paused state; the pause-ending write itself is
+          // left as the host acknowledged it, and it already carries the same exclusions.
+          if (written) { try { await save(db); } catch (restore) { /* the failing storage refuses the revert too */ } }
+          throw error;
         }
+        db = prepared;
         pending = null; recovery = null; activeKey = s.key; activeTitle = s.title; ready = true; held = null; generation++;
         note(accept ? 'recovered_' + reviewed.mode : 'reads_resumed', { profile: s.title, value: s.value, calibrationCommandSent: false });
         code = 200; result = { saved: true, profile: s.title, mode: accept ? reviewed.mode : manual === undefined ? 'auto' : 'manual',
@@ -1149,6 +1185,29 @@ function createPlugin(host) {
       }
     }).then(function () { return json(request, code, result); })
       .finally(function () { controlBusy = false; ui.changed(); });
+  }
+  // `lastRecovery` is one of: absent, positively recognized history, or a retained attempt. Only absent and recognized
+  // history may be ignored: a non-null record that does not read back as a shape this plugin writes is an attempt whose
+  // discriminator was damaged, so it fails closed instead of looking absent. Recognition is a closed list of the shapes
+  // this plugin actually writes -- no status other than the ones handled here, and none of the reload-only markers
+  // (`intent`, `previous`, `attempts`, `firstAt`, `command`, `cutoff`) that only a prepared attempt carries -- never a
+  // guess from one surviving field, because legitimate legacy Manual history carries `previousIntent` too.
+  function retainedAudit() {
+    var audit = db.lastRecovery;
+    if (audit === null || audit === undefined || audit.status === 'completed') return null;
+    if (audit.status === 'prepared' || audit.authority === 'operator_confirmed_reload_current') return audit;
+    // A value that is not even a record cannot be read back as a shape: it is an unknown attempt, and the persisted
+    // value is left exactly as it is (the sentinel is never written).
+    if (typeof audit !== 'object' || Array.isArray(audit)) return { unknown: true };
+    if (audit.status === undefined && !('intent' in audit) && !('previous' in audit) && !('attempts' in audit) &&
+        !('firstAt' in audit) && !('command' in audit) && !('cutoff' in audit)) {
+      if (audit.authority === 'operator_confirmed_manual' && typeof audit.serial === 'string' &&
+          typeof audit.profileKey === 'string' && grid(audit.value)) return null;
+      if (audit.authority === 'operator_accepted_current' && typeof audit.serial === 'string' &&
+          typeof audit.profileKey === 'string' && grid(audit.value) && grid(audit.previousExpected) &&
+          (audit.mode === 'auto' || audit.mode === 'manual')) return null;
+    }
+    return audit;
   }
   async function reviewRecovery(request) {
     recovery = null;
@@ -1166,6 +1225,10 @@ function createPlugin(host) {
           : recovering || controlBusy || waiting ? 'recovery_busy'
           : intent && (intent.serial !== s.serial || (intent.model && intent.model !== s.model)) ? 'wrong_machine'
           : !s.safe ? 'machine_busy' : null;
+        // A prepared reload cannot be finished under another profile: the review says so and names the profile the
+        // operator has to select, instead of offering a request that must fail closed.
+        var bound = retainedAudit();
+        if (!reason && bound && (bound.profileKey !== s.key || bound.profileTitle !== s.title)) reason = 'prepared_profile_mismatch';
         // A review is mode-bound: a profile mode change ends the earlier confirmation, even when nothing
         // else in the observed machine state moved and even if the change came from a partial recovery.
         if (consentedMode !== null && consentedMode !== mode) consentEpoch++;
@@ -1173,7 +1236,8 @@ function createPlugin(host) {
         recovery = { available: !reason, reason: reason, action: intent ? 'reload_current' : 'accept_current', context: reviewContext(), profileKey: s.key, profileTitle: s.title,
           serial: s.serial, model: s.model, value: s.value, command: intent ? intent.command : null, intent: intent ? intentId(intent) : null,
           mode: mode, profileChanged: !!intent && intent.key !== s.key, intentProfileKey: intent ? intent.key : null,
-          requiresSettledConfirmation: !!intent };
+          requiresSettledConfirmation: !!intent,
+          preparedProfileKey: bound ? bound.profileKey : null, preparedProfileTitle: bound ? bound.profileTitle : null };
       } catch (error) {
         var code = String(error.message || error); consentEpoch++; ui.changed(code);
         recovery = { available: false, reason: code };
@@ -1213,25 +1277,24 @@ function createPlugin(host) {
       var mode = manualNow === undefined ? 'auto' : 'manual';
       if (reload && mode !== reviewed.mode) { code = 409; result = { error: 'recovery_context_changed' }; return; }
       if (!reload) mode = 'manual';
+      // A retained reload attempt is recognized the same way in the review and here, and it is validated in full for
+      // every request: the profile it was prepared for, a readable reload authority and status, the same intent and its
+      // provenance. A damaged discriminator never hides the attempt, and identity never decides whether validation
+      // applies. Only a genuinely completed reload is history.
+      var prior = retainedAudit(), attemptProblem = !prior ? null
+        : prior.profileKey !== s.key || prior.profileTitle !== s.title ? 'profile'
+        : prior.authority !== 'operator_confirmed_reload_current' ? 'authority'
+        : prior.status !== 'prepared' ? 'status'
+        : !reload ? 'action'
+        : prior.intent !== intent ? 'intent'
+        : auditProblem(prior, originalIntent);
+      if (attemptProblem) {
+        code = 409;
+        result = attemptProblem === 'action' ? { error: 'prepared_recovery_requires_reload' }
+          : { error: 'invalid_recovery_audit', field: attemptProblem };
+        return;
+      }
       var prepared = JSON.parse(JSON.stringify(db)), m = prepared.machines['s:' + s.serial];
-      // An explicit retry of the same retained intent must not overwrite what the first attempt replaced, and a
-      // reload record that survived only in part is still that same attempt: it is validated, never discarded.
-      var audit = reload && db.lastRecovery && db.lastRecovery.authority === 'operator_confirmed_reload_current' ? db.lastRecovery : null;
-      // A finished reload is history: it is never lent to a later pause, even one repeating its intent exactly.
-      if (audit && audit.status === 'completed') audit = null;
-      var same = !!audit && (audit.intent === intent ||
-        (validIntent(audit.previousIntent) && sameIntent(audit.previousIntent, originalIntent)));
-      // That same record must still read back as the prepared attempt the retry is meant to resume.
-      var partial = !same ? null : audit.status !== 'prepared' ? 'status' : audit.intent !== intent ? 'intent' : null;
-      if (partial) { code = 409; result = { error: 'invalid_recovery_audit', field: partial }; return; }
-      var prior = same ? audit : null;
-      // Provenance that cannot be read back is never reused and never replaced by rebuilt values.
-      var unreadable = prior ? auditProblem(prior, originalIntent) : null;
-      if (unreadable) { code = 409; result = { error: 'invalid_recovery_audit', field: unreadable }; return; }
-      // A retained attempt belongs to the profile it was prepared for: another active profile must not adopt or
-      // overwrite its replaced-profile provenance. It fails closed until that same attempt can safely finish.
-      var misbound = prior && (prior.profileKey !== s.key || prior.profileTitle !== s.title) ? 'profile' : null;
-      if (misbound) { code = 409; result = { error: 'invalid_recovery_audit', field: misbound }; return; }
       // Audit the selected profile state this reload replaces, not only the old intent.
       var previous = !reload ? null : prior ? prior.previous : { expected: m.expected, baseline: m.baseline,
         program: m.programs[s.key] === undefined ? null : JSON.parse(JSON.stringify(m.programs[s.key])),
@@ -1260,15 +1323,36 @@ function createPlugin(host) {
       await save(prepared); db = prepared;
       final = await snapshot();
       if (!matches(final)) { code = 409; result = { error: 'recovery_context_changed' }; return; }
-      var completed = JSON.parse(JSON.stringify(prepared)); completed.pending = null;
-      // A finished reload is not a pending attempt: a later pause can never inherit its snapshot.
-      if (completed.lastRecovery) completed.lastRecovery.status = 'completed';
-      await save(completed);
-      if (!matches(await snapshot())) {
-        await save(prepared); db = prepared;
-        code = 409; result = { error: 'recovery_context_changed' }; return;
+      // The snapshot that ends the pause carries every shot reported as skipped so far, and every added write is
+      // followed by another observation: a workflow, value, state, enable or context change that lands while an
+      // exclusion write is being acknowledged is never resumed over. The loop leaves with the pause still durable and
+      // the last exclusion acknowledged, and the resume below happens in that same synchronous step (a mode change
+      // cannot happen while the pause owns the serialized chain). If a write cannot be acknowledged, the retained
+      // intent is restored instead of resuming into a state that could learn from a skipped shot.
+      var completed = null, ending = false; // the pause-ending snapshot is a write that may already have landed
+      try {
+        for (;;) {
+          if (mergeSkipped(prepared) > 0) { ending = false; await save(prepared); continue; }
+          completed = JSON.parse(JSON.stringify(prepared)); completed.pending = null;
+          // A finished reload is not a pending attempt: a later pause can never inherit its snapshot.
+          if (completed.lastRecovery) completed.lastRecovery.status = 'completed';
+          mergeSkipped(completed);
+          ending = true;
+          await save(completed);
+          if (!matches(await snapshot())) {
+            await save(prepared); db = prepared;
+            code = 409; result = { error: 'recovery_context_changed' }; return;
+          }
+          if (mergeSkipped(completed, true) === 0) break;
+        }
+      } catch (error) {
+        // A failed exclusion write restores the retained intent; a failed pause-ending write is left exactly as the
+        // host acknowledged it, because it already carries the same exclusions.
+        if (!ending) { try { db = prepared; await save(prepared); } catch (restore) { /* the failing storage refuses the revert too */ } }
+        throw error;
       }
-      db = completed; pending = null; recovery = null; activeKey = s.key; activeTitle = s.title;
+      db = completed;
+      pending = null; recovery = null; activeKey = s.key; activeTitle = s.title;
       ready = true; held = null; generation++;
       note(reload ? 'recovered_' + mode : 'recovered_manual', { profile: s.title, value: s.value, mode: mode,
         command: originalIntent.command, calibrationCommandSent: false });
@@ -1325,10 +1409,14 @@ function createPlugin(host) {
       if (event.name === 'workflowUpdated' && enabled && hydrated && !stopped) return workflowUpdated();
       if (!enabled || !ready || held) {
         // A paused plugin never evaluates, learns from or applies a shot, and says so instead of silently dropping
-        // the event. The shot is not consumed; the recovery fence also keeps it from replaying into a later write.
+        // the event. The shot is reported as skipped and its exclusion travels with the snapshot that ends the pause,
+        // so after an acknowledged recovery a replay -- in this process or after a restart -- cannot teach Auto from a
+        // reported skip.
         if (held && event.name === 'shotStored' && event.payload && event.payload.id != null) {
-          skippedShots = { count: skippedShots.count + 1, lastShotId: String(event.payload.id), lastAt: new Date().toISOString() };
-          note('shot_skipped_while_paused', { shotId: skippedShots.lastShotId, held: held });
+          var skipped = String(event.payload.id);
+          if (skippedShots.ids.indexOf(skipped) < 0) skippedShots.ids.push(skipped);
+          skippedShots.count++; skippedShots.lastShotId = skipped; skippedShots.lastAt = new Date().toISOString();
+          note('shot_skipped_while_paused', { shotId: skipped, held: held });
         }
         return;
       }

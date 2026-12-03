@@ -58,7 +58,9 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       (r.action === 'accept_current' ? ' Confirm this machine and value to resume; no calibration command is sent.'
         : ' Confirm only after checking that the previous change has finished; no calibration command is sent.');
     var messages = { machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
-      wrong_machine: 'Connect the selected DE1 before reviewing recovery.' };
+      wrong_machine: 'Connect the selected DE1 before reviewing recovery.',
+      prepared_profile_mismatch: 'A recovery for ' + (r.preparedProfileTitle || 'another profile') + ' is already prepared. Select ' +
+        (r.preparedProfileTitle || 'that profile') + ' to finish it; nothing was changed here.' };
     return typeof messages[r.reason] === 'string' ? messages[r.reason] : 'Recovery is not available. Check the machine connection and support code; do not reset saved state.';
   }
   function model() {

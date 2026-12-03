@@ -256,3 +256,38 @@ test('the generated page resolves a profile switch during verification with an e
     assert.equal(h.stored().lastRecovery.previousIntent.key, filterKey);
   } finally { h.plugin.onUnload(); }
 });
+
+// Issue #8 P2 through the compiled controller and the actual generated page: a prepared recovery belongs to the
+// profile it was prepared for, so the page must not offer a request that cannot be honoured and must name the
+// profile the operator has to select instead. A legacy action-omitted request cannot overwrite it either.
+test('the generated page offers no recovery while a prepared reload belongs to another profile', async () => {
+  const { saved } = await seed('auto');
+  saved.lastRecovery = { authority: 'operator_confirmed_reload_current', status: 'prepared', intent: 'paused-intent',
+    previousIntent: structuredClone(saved.pending), previous: { expected: 2, baseline: 2, program: null, override: null },
+    attempts: 1, firstAt: '2026-11-26T12:00:00.000Z', mode: 'auto', serial, profileKey: 'p:another-profile',
+    profileTitle: 'D-Flow / Step-down', value: 1, command: 2, cutoff: Date.now(), confirmedSettled: true,
+    calibrationCommandSent: false, at: '2026-11-26T12:00:00.000Z' };
+  const h = runtime(saved);
+  h.current = 1; h.workflow = { profile: structuredClone(filter) }; await h.start();
+  try {
+    assert.equal(h.status().held, 'unresolved_write_intent');
+    const page = open(h); await new Promise(resolve => setImmediate(resolve));
+    const e = page.elements, review = h.status().recovery;
+    assert.equal(review.available, false, 'ISSUE8_PAGE_PREPARED_PROFILE_BINDING: the third profile is not reviewable');
+    assert.equal(review.reason, 'prepared_profile_mismatch');
+    assert.equal(review.preparedProfileTitle, 'D-Flow / Step-down');
+    assert.equal(e['recovery-panel'].hidden, false);
+    assert.match(e['recovery-summary'].textContent, /is already prepared\. Select D-Flow \/ Step-down to finish it/,
+      'ISSUE8_PAGE_PREPARED_PROFILE_ACTION: the page names the profile to select');
+    assert.equal(e.recover.disabled, true); assert.equal(e['recovery-confirm'].disabled, true);
+    const before = h.stored();
+    const legacy = await h.handle({ endpoint: 'recover', method: 'POST',
+      body: { context: review.context, profileKey: review.profileKey, value: review.value, confirmSettled: true } });
+    assert.equal(legacy.status, 409, 'ISSUE8_PAGE_PREPARED_PROFILE_BINDING: no legacy request may overwrite it');
+    assert.equal(JSON.parse(legacy.body).saved, undefined);
+    assert.deepEqual(h.stored(), before);
+    assert.equal(h.stored().lastRecovery.status, 'prepared');
+    assert.equal(h.stored().lastRecovery.profileKey, 'p:another-profile');
+    assert.equal(h.posts.length, 0, 'ISSUE8_PAGE_ZERO_RECOVERY_POSTS');
+  } finally { h.plugin.onUnload(); }
+});
