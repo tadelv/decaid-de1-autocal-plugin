@@ -364,3 +364,39 @@ test('surface survives the real Streamline parser', { skip: !process.env.STREAML
   assert.equal(parsed.surfaces[0].action.closeOnShot, true);
   assert.equal(parsed.settingsOpen.presentation, 'overlay'); assert.equal(parser.liveEndpoint(manifest, parsed.live), 'changed');
 });
+
+test('cross-profile recovery copy names the differing profile and sends only the reviewed reload', async () => {
+  const b = browser(), e = b.elements;
+  b.model.canSetMode = false; b.model.mode = 'Calibration paused'; b.model.value = 2;
+  b.model.profile = { key: 'dflow', title: 'D-Flow / Step-down', mode: 'auto', manualValue: null, rememberedManual: null };
+  b.model.recovery = { available: true, action: 'reload_current', mode: 'auto', context: 'epoch-1', profileKey: 'dflow',
+    profileTitle: 'D-Flow / Step-down', value: 2, command: 2, serial: 'target', model: 'DE1Pro', profileChanged: true, intentProfileKey: 'filter3' };
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(e['recovery-panel'].hidden, false);
+  assert.match(e['recovery-values'].textContent, /Mode: Automatic/);
+  assert.match(e['recovery-values'].textContent, /paused change was for another profile/,
+    'ISSUE8_UI_CROSS_PROFILE_PROVENANCE');
+  assert.equal(e.recover.disabled, true);
+  e['recovery-confirm'].checked = true; e['recovery-confirm'].listeners.change();
+  await e.recover.listeners.click();
+  assert.deepEqual(b.recoveries, [{ context: 'epoch-1', profileKey: 'dflow', value: 2, confirmSettled: true, action: 'reload_current' }],
+    'ISSUE8_UI_CROSS_PROFILE_REVIEWED_ONLY');
+  assert.equal(b.commands.length, 0, 'ISSUE8_UI_ZERO_COMMANDS');
+  assert.match(e['action-message'].textContent, /Kept ×2\.000 in Automatic for D-Flow \/ Step-down/);
+});
+
+test('a paused calibration explicitly says that shots are being skipped', async () => {
+  const h = harness();
+  h.state.held = 'write_verification_failed';
+  h.state.shotsSkippedWhilePaused = { active: true, count: 2, lastShotId: 'shot-9', lastAt: '2026-12-03T12:00:00Z' };
+  h.state.decisions.unshift({ reason: 'shot_skipped_while_paused', shotId: 'shot-9' });
+  const m = await h.model();
+  assert.equal(m.mode, 'Calibration paused');
+  assert.match(m.notice, /Shots are not being evaluated while calibration is paused/, 'ISSUE8_UI_SHOT_SKIP_VISIBLE');
+  assert.match(m.notice, /2 shots have been skipped/, 'ISSUE8_UI_SHOT_SKIP_COUNT');
+  assert.deepEqual(m.shotsSkipped, h.state.shotsSkippedWhilePaused);
+  assert.equal(m.resultText, 'A shot arrived while calibration was paused; it was not evaluated or learned.');
+  assert.equal(m.supportCode, 'write_verification_failed', 'the pause stays the headline while the skipped shot is logged');
+  const html = h.page().body;
+  assert.match(html, /Shots are not being evaluated while calibration is paused/);
+});

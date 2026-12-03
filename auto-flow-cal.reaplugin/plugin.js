@@ -268,7 +268,8 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       no_write_needed: 'The value is close enough; no change was needed.', new_target: 'A new value was estimated from the last shot.',
       no_fit: 'Not enough usable shot data to suggest a new value.', manual_shot_ignored: 'Manual mode kept your chosen value.',
       profile_mode_saved: 'Your choice was saved for this profile.', deferred_busy: 'Waiting until the machine is idle.',
-      old_or_duplicate_shot: 'An already processed shot was ignored.', wrong_shot_machine: 'The shot did not identify the selected machine.'
+      old_or_duplicate_shot: 'An already processed shot was ignored.', wrong_shot_machine: 'The shot did not identify the selected machine.',
+      shot_skipped_while_paused: 'A shot arrived while calibration was paused; it was not evaluated or learned.'
     };
     return typeof messages[reason] === 'string' ? messages[reason] : reason ? 'See the support code for more information.' : 'No recent update.';
   }
@@ -281,14 +282,14 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
   }
   function recoveryMessage(r) {
     if (!r) return '';
-    if (r.available) return (r.action === 'accept_current' ? 'The machine now reads ' + fixed(r.value) + '. '
+    if (r.available) return (r.profileChanged ? 'The paused change was for a different profile; only the profile shown here is kept. ' : '') +
+      (r.action === 'accept_current' ? 'The machine now reads ' + fixed(r.value) + '. '
       : 'Paused request ' + fixed(r.command) + '; the machine now reads ' + fixed(r.value) + '. ') +
       (r.mode === 'manual' ? 'This keeps the profile in Manual and saves the current value as its manual value.'
         : 'This keeps the profile in Automatic and uses the current value as its new starting value.') +
       (r.action === 'accept_current' ? ' Confirm this machine and value to resume; no calibration command is sent.'
         : ' Confirm only after checking that the previous change has finished; no calibration command is sent.');
-    var messages = { recovery_profile_mismatch: 'Select the profile of the paused change, then tap Check again.',
-      machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
+    var messages = { machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
       wrong_machine: 'Connect the selected DE1 before reviewing recovery.' };
     return typeof messages[r.reason] === 'string' ? messages[r.reason] : 'Recovery is not available. Check the machine connection and support code; do not reset saved state.';
   }
@@ -297,6 +298,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     var fitted = decisions.find(function (d) { return d.reason === 'new_target' && d.fit && d.fit.fitted; });
     var applied = decisions.find(function (d) { return d.reason === 'applied_verified'; });
     var profile = s.profile || null, manual = profile && profile.mode === 'manual';
+    var skipped = s.shotsSkippedWhilePaused || { active: !!s.held, count: 0, lastShotId: null, lastAt: null };
     var remembered = profile && typeof profile.rememberedManual === 'number' ? profile.rememberedManual : null;
     var mode = s.held ? 'Calibration paused' : s.stopped ? 'Calibration stopped' : !s.enabled ? 'Calibration is off'
       : !s.ready ? 'Connecting to your machine…' : s.unresolvedIntent ? 'Checking the last change…'
@@ -318,9 +320,13 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     var notice = unavailable ? (unavailable === 'target_not_configured' ? 'Enter your DE1 serial number in the plugin settings first.'
       : unavailable === 'wrong_machine' || unavailable === 'machine_changed' ? 'Connect the DE1 selected in the plugin settings, then tap Check again.'
       : 'Cannot read the selected DE1. Check its connection, then tap Check again.')
-      : s.held ? pauseMessage(s.held) : outside ? 'The value on your machine was changed outside this plugin.' : '';
+      : s.held ? pauseMessage(s.held) + (skipped.count
+        ? ' Shots are not being evaluated while calibration is paused; ' + skipped.count + ' shot' + (skipped.count === 1 ? ' has' : 's have') + ' been skipped.'
+        : ' Shots are not being evaluated while calibration is paused.')
+      : outside ? 'The value on your machine was changed outside this plugin.' : '';
     return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, controlsHelp: help, notice: notice,
       recovery: s.recovery || null, recoveryText: recoveryMessage(s.recovery), verificationFailure: s.verificationFailure || null,
+      shotsSkipped: skipped,
       profile: profile, context: s.context || null, canRetryRead: s.canRetryRead === true,
       canSetMode: s.canSetMode === true && !unavailable && number(value),
       automatic: !!s.enabled && !!s.ready && !s.stopped && !s.held && !manual,
@@ -339,7 +345,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     }
     try {
       var m = model();
-      var signature = JSON.stringify([m.value, m.error, m.mode, m.lastTarget, m.lastApplied, m.profile, m.canSetMode]);
+      var signature = JSON.stringify([m.value, m.error, m.mode, m.lastTarget, m.lastApplied, m.profile, m.canSetMode, m.shotsSkipped]);
       if (signature === pushed) return;
       pushed = signature; host.emit('changed', { what: 'skin' });
     } catch (error) { /* A missing display/push capability must never stop calibration. */ }
@@ -450,7 +456,8 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
         : 'I checked this machine and value, and the previous change has finished.');
       text('recovery-values', next && typeof next.mode === 'string'
         ? 'Mode: ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') +
-          (accept ? '' : ' · paused request ' + multiplier(next.command)) + ' · current machine value ' + multiplier(next.value) : '');
+          (accept ? '' : ' · paused request ' + multiplier(next.command)) + ' · current machine value ' + multiplier(next.value) +
+          (next.profileChanged ? ' · paused change was for another profile' : '') : '');
       text('recover', next && typeof next.value === 'number' && typeof next.mode === 'string'
         ? accept ? 'Use ' + multiplier(next.value) + ' and resume'
           : 'Keep ' + multiplier(next.value) + ' in ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') : 'Keep current value');
@@ -615,6 +622,7 @@ function createPlugin(host) {
   var enabled = false, expectedSerial = '', boundModel = null, stopped = true, ready = false, hydrated = false, held = null;
   var generation = 0, activeKey = null, activeTitle = null, pending = null, waiting = null, retryQueued = false, lastRetry = 0, controlBusy = false;
   var chain = Promise.resolve(), decisions = [], db = empty(), readStops = [];
+  var skippedShots = { count: 0, lastShotId: null, lastAt: null };
   var workflowCheck = null, workflowRevision = 0, recovering = false, recovery = null;
   var consentEpoch = 0, observed = null, consentedMode = null;
   var session = Date.now().toString(36) + '-' + Math.random().toString(36), revision = 0;
@@ -658,7 +666,7 @@ function createPlugin(host) {
     host.log('[auto-flow-cal] ' + JSON.stringify(result));
     ui.changed(reason);
   }
-  function hold(reason) { held = reason; pending = null; note(reason); }
+  function hold(reason) { if (!held) skippedShots = { count: 0, lastShotId: null, lastAt: null }; held = reason; pending = null; note(reason); }
   function serialized(work) {
     chain = chain.then(work).catch(function (error) { if (!error.cancelledRead) hold(String(error.message || error)); });
     return chain;
@@ -1151,18 +1159,20 @@ function createPlugin(host) {
         var intent = db.pending, m = record(s), manual = m && m.overrides ? m.overrides[manualKey(s.title)] : undefined;
         var mode = manual === undefined ? 'auto' : 'manual';
         // A differing read-back is no longer a blocking reason: the explicit reload request accepts it.
+        // Neither is a profile that changed during verification: the review moves to the profile that is active
+        // now so the operator can explicitly keep the value there. The paused intent is never cleared by that
+        // match, and the legacy action-omitted recovery still only matches its own profile.
         var reason = intent && !validIntent(intent) || !m ? 'invalid_saved_state'
           : recovering || controlBusy || waiting ? 'recovery_busy'
           : intent && (intent.serial !== s.serial || (intent.model && intent.model !== s.model)) ? 'wrong_machine'
-          : !s.safe ? 'machine_busy'
-          : intent && intent.key !== s.key ? 'recovery_profile_mismatch' : null;
+          : !s.safe ? 'machine_busy' : null;
         // A review is mode-bound: a profile mode change ends the earlier confirmation, even when nothing
         // else in the observed machine state moved and even if the change came from a partial recovery.
         if (consentedMode !== null && consentedMode !== mode) consentEpoch++;
         consentedMode = mode;
         recovery = { available: !reason, reason: reason, action: intent ? 'reload_current' : 'accept_current', context: reviewContext(), profileKey: s.key, profileTitle: s.title,
           serial: s.serial, model: s.model, value: s.value, command: intent ? intent.command : null, intent: intent ? intentId(intent) : null,
-          mode: mode,
+          mode: mode, profileChanged: !!intent && intent.key !== s.key, intentProfileKey: intent ? intent.key : null,
           requiresSettledConfirmation: !!intent };
       } catch (error) {
         var code = String(error.message || error); consentEpoch++; ui.changed(code);
@@ -1189,10 +1199,12 @@ function createPlugin(host) {
     return serialized(async function () {
       var originalIntent = db.pending, token = generation, intent = intentId(originalIntent);
       function matches(s) {
-        // The old matching-only authority still requires the read-back to equal the paused command.
+        // The old matching-only authority still requires the read-back to equal the paused command on the profile
+        // that owns the intent. The explicit reload accepts the reviewed profile that is active now, whatever it
+        // is: the paused intent is only audited there, never replayed or attributed to it.
         return !stopped && enabled && generation === token && body.context === reviewContext() && s.safe && s.serial === originalIntent.serial &&
-          (!originalIntent.model || s.model === originalIntent.model) && s.key === body.profileKey && s.key === originalIntent.key &&
-          s.value === body.value && (reload || s.value === originalIntent.command);
+          (!originalIntent.model || s.model === originalIntent.model) && s.key === body.profileKey && s.key === reviewed.profileKey &&
+          (reload || s.key === originalIntent.key) && s.value === body.value && (reload || s.value === originalIntent.command);
       }
       await settleWorkflow();
       var s = await snapshot();
@@ -1216,6 +1228,10 @@ function createPlugin(host) {
       // Provenance that cannot be read back is never reused and never replaced by rebuilt values.
       var unreadable = prior ? auditProblem(prior, originalIntent) : null;
       if (unreadable) { code = 409; result = { error: 'invalid_recovery_audit', field: unreadable }; return; }
+      // A retained attempt belongs to the profile it was prepared for: another active profile must not adopt or
+      // overwrite its replaced-profile provenance. It fails closed until that same attempt can safely finish.
+      var misbound = prior && (prior.profileKey !== s.key || prior.profileTitle !== s.title) ? 'profile' : null;
+      if (misbound) { code = 409; result = { error: 'invalid_recovery_audit', field: misbound }; return; }
       // Audit the selected profile state this reload replaces, not only the old intent.
       var previous = !reload ? null : prior ? prior.previous : { expected: m.expected, baseline: m.baseline,
         program: m.programs[s.key] === undefined ? null : JSON.parse(JSON.stringify(m.programs[s.key])),
@@ -1271,7 +1287,9 @@ function createPlugin(host) {
       fitMethod: 'fixed_zero_lag_v2', gain: 1, perShotCap: null, bounds: [0.35, 2], deadband: 0.01,
       queuedWriteProtection: 'best_effort_only', persistentManualOverride: true,
       held: held, pending: pending, unresolvedIntent: db.pending, recovery: recovery,
-      verificationFailure: db.pending && db.pending.verification || null, machines: db.machines, decisions: decisions };
+      verificationFailure: db.pending && db.pending.verification || null, machines: db.machines, decisions: decisions,
+      shotsSkippedWhilePaused: { active: !!held, count: skippedShots.count,
+        lastShotId: skippedShots.lastShotId, lastAt: skippedShots.lastAt } };
   }
   function stop() {
     ui.stop();
@@ -1305,7 +1323,15 @@ function createPlugin(host) {
       }
       if (event.name === 'shutdown') { stop(); return; }
       if (event.name === 'workflowUpdated' && enabled && hydrated && !stopped) return workflowUpdated();
-      if (!enabled || !ready || held) return;
+      if (!enabled || !ready || held) {
+        // A paused plugin never evaluates, learns from or applies a shot, and says so instead of silently dropping
+        // the event. The shot is not consumed; the recovery fence also keeps it from replaying into a later write.
+        if (held && event.name === 'shotStored' && event.payload && event.payload.id != null) {
+          skippedShots = { count: skippedShots.count + 1, lastShotId: String(event.payload.id), lastAt: new Date().toISOString() };
+          note('shot_skipped_while_paused', { shotId: skippedShots.lastShotId, held: held });
+        }
+        return;
+      }
       if (event.name === 'shotStored' && event.payload && event.payload.id != null) {
         var id = String(event.payload.id), epoch = generation;
         return serialized(function () { return inspect(id, epoch); });
