@@ -5873,3 +5873,187 @@ test('a prepared reload is bound to the exact content hash, not only the automat
   assert.equal((await retry.recover({ ...recoveryBody(legacyReview), action: 'reload_current' })).status, 200);
   assert.equal(retry.posts.length, 0);
 });
+
+// A retained intent records the exact content version it was authorized for. A profile-level target edit keeps the
+// automatic key {title, version, steps} and only changes the host content hash, so that hash is the only evidence that
+// the content the intent was prepared against is no longer the active one. The action-omitted (matching-only) shape is
+// the old authority and must not finish an intent under another version: only the explicit reload may accept it.
+const HASHED_INTENT = { original: 'profile:44444444444444444444', edited: 'profile:55555555555555555555' };
+
+async function hashBoundHold(options = {}) {
+  const base = { ...profile, targetWeight: 36 }, edited = { ...base, targetWeight: 40 };
+  const seed = harness();
+  seed.current = 2;
+  seed.workflow = { profile: structuredClone(base), profileHash: HASHED_INTENT.original };
+  await seed.start();
+  const key = seed.status().profile.key;
+  const saved = seed.stored(), record = saved.machines['s:' + serial];
+  record.programs[key] = { target: 2, applied: 2 };
+  saved.pending = { serial, model: 'DE1Pro', key, hash: HASHED_INTENT.original, shotId: null, expected: 2, command: 2, kind: 'learning' };
+  seed.plugin.onUnload();
+  const h = harness({ ...options, saved });
+  h.current = 2;
+  h.noProfileHash = !!options.omittedHash;
+  h.workflow = options.omittedHash ? { profile: structuredClone(edited) }
+    : { profile: structuredClone(options.sameHash ? base : edited), profileHash: options.sameHash ? HASHED_INTENT.original : HASHED_INTENT.edited };
+  await h.start();
+  return { h, key };
+}
+
+test('a matching-only recovery cannot accept another content version that shares the automatic key', async () => {
+  const { h, key } = await hashBoundHold();
+  try {
+    assert.equal(h.status().held, 'unresolved_write_intent');
+    const model = await h.view(), review = model.recovery;
+    assert.equal(model.profile.key, key, 'a profile-level target edit keeps the automatic key');
+    assert.equal(model.profile.hash, HASHED_INTENT.edited, 'the host content hash is not the intent\'s');
+    assert.equal(review.available, true, 'the pause stays reviewable on the active version');
+    assert.equal(review.profileChanged, true);
+    assert.equal(review.action, 'reload_current');
+    assert.equal(review.value, 2, 'the read-back equals the paused command');
+    const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+    const legacy = await h.recover({ context: review.context, profileKey: review.profileKey, value: review.value, confirmSettled: true });
+    assert.equal(legacy.status, 409, 'MATCHING_ONLY_RECOVERY_HONORS_INTENT_HASH: the action-omitted request is refused');
+    const answer = JSON.parse(legacy.body);
+    assert.equal(answer.error, 'recovery_context_changed');
+    assert.notEqual(answer.saved, true);
+    assert.deepEqual(h.stored(), before, 'the retained intent, its records and its maps are unchanged');
+    assert.equal(h.stored().pending.hash, HASHED_INTENT.original);
+    assert.equal(h.stored().lastRecovery, undefined, 'no audit is written for the wrong version');
+    assert.deepEqual(h.stored().machines['s:' + serial].bindings, {}, 'no Manual choice is created from the mismatch');
+    assert.equal(h.writes.length, writes, 'nothing is durably rewritten');
+    assert.equal(h.posts.length, posted, 'no recovery calibration POSTs');
+    assert.equal(h.current, 2);
+    assert.equal(h.status().held, 'unresolved_write_intent');
+    assert.equal(h.status().unresolvedIntent.hash, HASHED_INTENT.original);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('a retained hashed intent is not finished by an old host that genuinely omits the profile hash', async () => {
+  const { h, key } = await hashBoundHold({ omittedHash: true });
+  try {
+    assert.equal(h.status().held, 'unresolved_write_intent');
+    const model = await h.view(), review = model.recovery;
+    assert.equal(model.profile.key, key);
+    assert.equal(model.profile.hash, null, 'a host that omits the field reports no hash in this session');
+    assert.equal(model.profile.compatibility, 'name');
+    assert.equal(review.available, true, 'the pause is still reviewable');
+    assert.equal(review.value, 2);
+    const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
+    const legacy = await h.recover({ context: review.context, profileKey: review.profileKey, value: review.value, confirmSettled: true });
+    assert.equal(legacy.status, 409, 'MATCHING_ONLY_RECOVERY_HONORS_INTENT_HASH: no hash is not the intent\'s hash');
+    assert.equal(JSON.parse(legacy.body).error, 'recovery_context_changed');
+    assert.deepEqual(h.stored(), before, 'the retained intent and the name namespace are unchanged');
+    assert.equal(h.stored().pending.hash, HASHED_INTENT.original);
+    assert.equal(h.stored().lastRecovery, undefined);
+    assert.equal(h.stored().machines['s:' + serial].overrides['t:Trial'], undefined, 'no name Manual choice is written');
+    assert.equal(h.writes.length, writes);
+    assert.equal(h.posts.length, posted, 'no recovery calibration POSTs');
+    assert.equal(h.status().held, 'unresolved_write_intent');
+  } finally { h.plugin.onUnload(); }
+});
+
+// Positive control: the same matching-only shape still finishes the version the intent was prepared on.
+test('a matching-only recovery still finishes its own exact content version without a calibration command', async () => {
+  const { h } = await hashBoundHold({ sameHash: true });
+  try {
+    const model = await h.view(), review = model.recovery;
+    assert.equal(model.profile.hash, HASHED_INTENT.original);
+    assert.equal(review.available, true);
+    assert.equal(review.profileChanged, false);
+    assert.equal(review.value, 2);
+    const posted = h.posts.length;
+    const response = await h.recover({ context: review.context, profileKey: review.profileKey, value: review.value, confirmSettled: true });
+    assert.equal(response.status, 200, response.body);
+    const answer = JSON.parse(response.body);
+    assert.equal(answer.saved, true); assert.equal(answer.mode, 'manual'); assert.equal(answer.value, 2);
+    assert.equal(answer.calibrationCommandSent, false);
+    assert.equal(h.posts.length, posted, 'no recovery calibration POSTs');
+    assert.equal(h.current, 2);
+    assert.equal(h.status().held, null);
+    assert.equal(h.stored().pending, null);
+    assert.equal(h.stored().machines['s:' + serial].bindings[HASHED_INTENT.original].value, 2);
+    assert.equal(h.stored().machines['s:' + serial].bindings[HASHED_INTENT.edited], undefined);
+    assert.equal(h.stored().lastRecovery.authority, 'operator_confirmed_manual');
+  } finally { h.plugin.onUnload(); }
+});
+
+// The explicit path is preserved: a reviewed reload accepts the version that is active now, with its own provenance.
+test('the explicit reload still accepts the edited content version with its own audit and no command', async () => {
+  const { h, key } = await hashBoundHold();
+  try {
+    const review = (await h.view()).recovery;
+    const posted = h.posts.length;
+    const response = await h.recover({ ...recoveryBody(review), action: 'reload_current' });
+    assert.equal(response.status, 200, response.body);
+    const answer = JSON.parse(response.body);
+    assert.equal(answer.saved, true); assert.equal(answer.calibrationCommandSent, false); assert.equal(answer.mode, 'auto');
+    assert.equal(h.posts.length, posted, 'ZERO_RECOVERY_POSTS: the reload never resends the paused command');
+    assert.equal(h.current, 2);
+    assert.equal(h.status().held, null); assert.equal(h.status().unresolvedIntent, null);
+    const m = h.stored().machines['s:' + serial], audit = h.stored().lastRecovery;
+    assert.equal(audit.authority, 'operator_confirmed_reload_current');
+    assert.equal(audit.status, 'completed');
+    assert.equal(audit.profileHash, HASHED_INTENT.edited, 'the audit names the version it actually reviewed');
+    assert.equal(audit.previousIntent.hash, HASHED_INTENT.original, 'the paused intent keeps its own version');
+    assert.equal(audit.previousIntent.key, key);
+    assert.equal(audit.previousIntent.command, 2);
+    assert.deepEqual(m.programs[key], { target: 2, applied: 2 });
+    assert.deepEqual(m.bindings, {}, 'an Automatic reload creates no Manual choice');
+    assert.equal(m.identityResolved[HASHED_INTENT.edited].mode, 'auto');
+  } finally { h.plugin.onUnload(); }
+});
+
+// Deliberate legacy recovery: an intent that never recorded a hash keeps its matching-only authority.
+test('a genuinely legacy hashless intent still recovers by matching its own profile and command', async () => {
+  const seed = harness();
+  seed.current = 2;
+  seed.noProfileHash = true;
+  await seed.start();
+  const key = seed.status().profile.key;
+  const saved = seed.stored(), record = saved.machines['s:' + serial];
+  record.programs[key] = { target: 2, applied: 2 };
+  saved.pending = { serial, key, shotId: null, expected: 2, command: 2, kind: 'manual' };
+  seed.plugin.onUnload();
+  const h = harness({ saved });
+  h.current = 2;
+  h.noProfileHash = true;
+  await h.start();
+  try {
+    assert.equal(h.status().held, 'unresolved_write_intent');
+    const model = await h.view(), review = model.recovery;
+    assert.equal(model.profile.hash, null, 'an old host reports no content hash');
+    assert.equal(review.available, true);
+    const response = await h.recover({ context: review.context, profileKey: review.profileKey, value: review.value, confirmSettled: true });
+    assert.equal(response.status, 200, 'a hashless intent is not a hash mismatch: ' + response.body);
+    assert.equal(JSON.parse(response.body).mode, 'manual');
+    assert.equal(h.posts.length, 0, 'no recovery calibration POSTs');
+    assert.equal(h.stored().machines['s:' + serial].overrides['t:Trial'], 2);
+    assert.equal(h.stored().lastRecovery.authority, 'operator_confirmed_manual');
+    assert.deepEqual(h.stored().machines['s:' + serial].bindings, {}, 'a name-mode recovery writes no hash choice');
+  } finally { h.plugin.onUnload(); }
+});
+
+// Malformed intent validation is unchanged: a hash that is present but unusable is unreadable saved state, never a
+// legacy hashless intent that the new comparison could be tricked into accepting.
+test('a malformed intent hash is still invalid saved state and never a hashless legacy intent', async () => {
+  const { h: seed } = await hashBoundHold({ sameHash: true });
+  seed.plugin.onUnload();
+  const saved = seed.stored();
+  saved.pending.hash = 'profile:XYZ';
+  const corrupt = structuredClone(saved);
+  const h = harness({ saved });
+  h.current = 2;
+  h.workflow = { profile: structuredClone(profile), profileHash: HASHED_INTENT.original };
+  await h.start();
+  try {
+    assert.equal(h.status().held, 'invalid_saved_state');
+    assert.equal(h.status().ready, false);
+    assert.equal((await h.view()).recovery, null, 'no review is offered for unreadable state');
+    const response = await h.recover({ context: 'stale', profileKey: saved.pending.key, value: 2, confirmSettled: true });
+    assert.equal(response.status, 409);
+    assert.equal(JSON.parse(response.body).error, 'recovery_unavailable');
+    assert.equal(h.writes.length, 0); assert.equal(h.posts.length, 0);
+    assert.deepEqual(h.stored(), corrupt, 'the unreadable record is retained exactly as stored');
+  } finally { h.plugin.onUnload(); }
+});

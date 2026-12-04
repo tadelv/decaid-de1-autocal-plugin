@@ -664,12 +664,14 @@ function createPlugin(host) {
     m.highWater = stamp; m.consumed.push(id);
     // Historical shots may predate the host hash. They are never attributed to Manual by title. Three different things
     // are set aside here: a known content version with an active Manual binding (that hash is the authority for this
-    // shot), an unidentifiable shot while the active profile is Manual (an exclusion that protects that current choice
-    // from evidence nobody can attribute), and -- on a host whose live workflow never reports a hash -- the old
-    // exact-title rule, where a shot for a profile that is Manual by name is excluded exactly as it was before the field
-    // existed. A hash embedded in that historical shot is history, never proof that the current workflow reports one, so
-    // it cannot cancel the name exclusion; the hash-capable-host exclusions stay exactly as they were.
-    var knownManualHash = validHash(shotHash) && bind(m, shotHash) !== undefined;
+    // shot, but only while this operation is hash-capable -- a stored hash binding is inactive on a host that omits the
+    // field, so a hash carried by the historical shot can neither define that capability nor own Manual there), an
+    // unidentifiable shot while the active profile is Manual (an exclusion that protects that current choice from
+    // evidence nobody can attribute), and -- on a host whose live workflow never reports a hash -- the old exact-title
+    // rule, where a shot for a profile that is Manual by name is excluded exactly as it was before the field existed.
+    // A hash embedded in that historical shot is history, never proof that the current workflow reports one, so it
+    // cannot cancel the name exclusion; the hash-capable-host exclusions stay exactly as they were.
+    var knownManualHash = validHash(activeHash) && validHash(shotHash) && bind(m, shotHash) !== undefined;
     var unidentifiableForCurrentManual = !validHash(shotHash) && programKey === activeKey && validHash(activeHash) && bind(m, activeHash) !== undefined;
     var unidentifiableForCurrentName = !validHash(activeHash) && activeName(m, shot.workflow.profile.title) !== undefined;
     if (knownManualHash || unidentifiableForCurrentManual || unidentifiableForCurrentName) {
@@ -1027,12 +1029,15 @@ function createPlugin(host) {
     return serialized(async function () {
       var originalIntent = db.pending, token = generation, intent = intentId(originalIntent);
       function matches(s) {
-        // The old matching-only authority still requires the read-back to equal the paused command on the profile
-        // that owns the intent. The explicit reload accepts the reviewed profile that is active now, whatever it
-        // is: the paused intent is only audited there, never replayed or attributed to it.
+        // The old matching-only authority requires the read-back to equal the paused command on the profile AND the exact
+        // content version that owns the intent: a profile-level target edit keeps the automatic key, so the key alone is
+        // not that identity. An intent that never recorded a hash (a genuinely legacy one) keeps its own authority. The
+        // explicit reload accepts the reviewed profile that is active now, whatever it is: the paused intent is only
+        // audited there, never replayed or attributed to it.
         return !stopped && enabled && generation === token && body.context === reviewContext() && s.safe && s.serial === originalIntent.serial &&
           (!originalIntent.model || s.model === originalIntent.model) && s.key === body.profileKey && s.key === reviewed.profileKey &&
-          (reload || s.key === originalIntent.key) && s.value === body.value && (reload || s.value === originalIntent.command);
+          (reload || s.key === originalIntent.key) && (reload || !validHash(originalIntent.hash) || s.hash === originalIntent.hash) &&
+          s.value === body.value && (reload || s.value === originalIntent.command);
       }
       await settleWorkflow();
       var s = await snapshot();
