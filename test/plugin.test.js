@@ -3589,6 +3589,79 @@ test('a recovery aborted during the completion acknowledgement keeps the pause a
   } finally { h.plugin.onUnload(); }
 });
 
+// Accepted follow-up P2: an acknowledged completion write is durable, but acknowledging it says nothing about the
+// snapshot that is read back afterwards. That read is not part of the acknowledgement, so when it fails the prepared
+// recovery and its retained intent must be restored instead of leaving the completion as the durable state.
+test('an acknowledged completion whose following read fails restores the prepared recovery and never resumes', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock);
+  const { h } = await reloadHold('auto', { clock, timers });
+  try {
+    const posted = h.posts.length;
+    const base = h.storageAttempts, intent = structuredClone(h.stored().pending);
+    let failing = false;
+    // Only the machine identity read that follows the acknowledgement fails, and its retries are exhausted.
+    h.response = u => failing && u.pathname.endsWith('/machine/info') ? { ok: false, status: 503, json: async () => ({}) } : null;
+    h.holdAckAt = base + 2; // the completion acknowledgement
+    const review = (await h.view()).recovery;
+    const response = h.recover({ ...recoveryBody(review), action: 'reload_current' }); // deliberately not awaited
+    await h.waitAck();
+    // The completion write is acknowledged first; the read-back after it starts failing only from that point on.
+    h.ackHook = () => { h.ackHook = null; failing = true; };
+    h.holdAckAt = null; h.releaseAck();
+    let answered = null;
+    response.then(result => { answered = result; });
+    for (let i = 0; i < 40 && !answered; i++) { await new Promise(resolve => setImmediate(resolve)); if (!answered && timers.size) await timers.next(); }
+    assert.ok(answered, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: the recovery must answer instead of waiting forever');
+    assert.ok(answered.status >= 400, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: the recovery never reports success');
+    assert.notEqual(JSON.parse(answered.body).saved, true, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: no saved claim');
+    assert.ok(h.status().held, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: the pause stays');
+    assert.equal(h.status().calibrationWritesAllowed, false);
+    assert.equal(h.posts.length, posted, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: no calibration command');
+    // The acknowledged completion is rolled back, and the retained intent stays exactly as it was.
+    const durable = h.acked();
+    assert.deepEqual({ pending: durable.pending, status: durable.lastRecovery.status }, { pending: intent, status: 'prepared' },
+      'ISSUE8_COMPLETION_ACKED_READ_FAILED: the retained intent and prepared recovery stay durable');
+    assert.deepEqual(durable.lastRecovery.previousIntent, intent, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: its provenance is unchanged');
+    assert.equal(h.storageAttempts, base + 3, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: exactly one restore write');
+    const restart = harness({ saved: durable, shots: h.shots });
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      assert.equal(restart.status().held, 'unresolved_write_intent', 'ISSUE8_COMPLETION_ACKED_READ_FAILED: a restart stays paused');
+      assert.equal(restart.status().ready, false, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: the restart never arms silently');
+      assert.deepEqual(restart.status().unresolvedIntent, intent, 'ISSUE8_COMPLETION_ACKED_READ_FAILED: the restart keeps the intent');
+      assert.equal(restart.posts.length, 0);
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
+// The adjacent phase control: here the completion write itself is never acknowledged, so the host may or may not have
+// persisted it. That phase keeps its established behavior -- the ambiguous write is left exactly as written and no
+// rollback write of its own is attempted -- which is what the acknowledged-then-unreadable phase above must not do.
+test('an unacknowledged completion write is left as written without a rollback write', async () => {
+  const { h } = await reloadHold('auto');
+  try {
+    const posted = h.posts.length;
+    const base = h.storageAttempts, intent = structuredClone(h.stored().pending);
+    h.failStorageAt = base + 2; // the preparation lands, the completion write fails
+    const answered = await h.recover({ ...recoveryBody((await h.view()).recovery), action: 'reload_current' });
+    assert.ok(answered.status >= 400, 'ISSUE8_COMPLETION_ACK_LOST: the recovery never reports success');
+    assert.notEqual(JSON.parse(answered.body).saved, true);
+    assert.equal(h.storageAttempts, base + 2, 'ISSUE8_COMPLETION_ACK_LOST: the ambiguous write is not duplicated');
+    assert.ok(h.status().held, 'ISSUE8_COMPLETION_ACK_LOST: the pause stays');
+    assert.equal(h.posts.length, posted, 'ISSUE8_COMPLETION_ACK_LOST: no calibration command');
+    const durable = h.stored();
+    assert.deepEqual(durable.pending, intent, 'ISSUE8_COMPLETION_ACK_LOST: the retained intent stays durable');
+    assert.equal(durable.lastRecovery.status, 'prepared');
+    const restart = harness({ saved: h.acked() });
+    restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
+    try {
+      assert.equal(restart.status().held, 'unresolved_write_intent', 'ISSUE8_COMPLETION_ACK_LOST: a restart stays paused');
+      assert.deepEqual(restart.status().unresolvedIntent, intent);
+      assert.equal(restart.posts.length, 0);
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
 // The exclusion of the paused interval is part of the resume snapshot: if that write cannot be acknowledged the
 // recovery must not report success, and the pause with its retained intent stays authoritative.
 test('a resume whose exclusion cannot be written keeps the pause and the retained intent', async () => {

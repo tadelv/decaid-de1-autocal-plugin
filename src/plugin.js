@@ -711,7 +711,7 @@ function createPlugin(host) {
       // the last exclusion acknowledged, and the resume below happens in that same synchronous step (a mode change
       // cannot happen while the pause owns the serialized chain). If a write cannot be acknowledged, the retained
       // intent is restored instead of resuming into a state that could learn from a skipped shot.
-      var completed = null, ending = false; // the pause-ending snapshot is a write that may already have landed
+      var completed = null, ending = false, acknowledged = false; // the pause-ending snapshot is a write that may already have landed
       try {
         for (;;) {
           if (mergeSkipped(prepared) > 0) { ending = false; await save(prepared); continue; }
@@ -719,9 +719,12 @@ function createPlugin(host) {
           // A finished reload is not a pending attempt: a later pause can never inherit its snapshot.
           if (completed.lastRecovery) completed.lastRecovery.status = 'completed';
           mergeSkipped(completed);
-          ending = true;
+          ending = true; acknowledged = false;
           await save(completed);
-          if (!matches(await snapshot())) {
+          acknowledged = true; // the pause-ending write is durable; only the read below can still fail
+          var after = await snapshot();
+          acknowledged = false;
+          if (!matches(after)) {
             await save(prepared); db = prepared;
             code = 409; result = { error: 'recovery_context_changed' }; return;
           }
@@ -729,8 +732,10 @@ function createPlugin(host) {
         }
       } catch (error) {
         // A failed exclusion write restores the retained intent; a failed pause-ending write is left exactly as the
-        // host acknowledged it, because it already carries the same exclusions.
-        if (!ending) { try { db = prepared; await save(prepared); } catch (restore) { /* the failing storage refuses the revert too */ } }
+        // host acknowledged it, because it already carries the same exclusions. Once that write is acknowledged, the
+        // read that follows is a separate failure: the prepared record and its retained intent are restored, so an
+        // unreadable machine never leaves a completed reload as the durable state.
+        if (!ending || acknowledged) { try { db = prepared; await save(prepared); } catch (restore) { /* the failing storage refuses the revert too */ } }
         throw error;
       }
       db = completed;
