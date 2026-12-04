@@ -1,17 +1,25 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
+const crypto = require('node:crypto');
 const { buildPlugin } = require('../tools/build-plugin');
 
 // Compiled controller plus the actual generated page client, sharing one simulated host.
 const payload = buildPlugin();
 const serial = 'trial-de1';
+// Test-only stand-in for the host's existing content hash: metadata does not change it, recipe content does.
+function contentOf(p) { const { title, author, notes, ...rest } = p; return rest; }
+const profileHashOf = p => 'profile:' + crypto.createHash('sha256').update(JSON.stringify(contentOf(p))).digest('hex').slice(0, 20);
+function withHostHash(workflow) { const copy = structuredClone(workflow); if (copy.profileHash === undefined) copy.profileHash = profileHashOf(copy.profile); return copy; }
+function retargetShot(s, p) { s.workflow.profile = structuredClone(p); s.workflow.profileHash = profileHashOf(p); return s; }
+const bindingOf = (m, p) => m && m.bindings && m.bindings[profileHashOf(p)] ? m.bindings[profileHashOf(p)].value : undefined;
+const rememberedOf = (m, p) => m && m.remembered && m.remembered[profileHashOf(p)] ? m.remembered[profileHashOf(p)].value : undefined;
 const filter = { title: 'Filter3', version: '1', steps: [{ name: 'pour', flow: 2 }] };
 const dflow = { title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour', pressure: 6 }] };
 
 function shot(id, multiplier, second) {
   return { id, timestamp: `2026-11-26T12:00:${String(second).padStart(2, '0')}.000001`,
-    workflow: { profile: structuredClone(filter), machine: { model: 'DE1Pro', serialNumber: serial, provenanceStatus: 'captured', flowCalibration: 1.13 } },
+    workflow: { profile: structuredClone(filter), profileHash: profileHashOf(filter), machine: { model: 'DE1Pro', serialNumber: serial, provenanceStatus: 'captured', flowCalibration: 1.13 } },
     measurements: Array.from({ length: 41 }, (_, i) => {
       const t = i / 4;
       return { machine: { timestamp: t, state: { state: 'espresso' }, profileFrame: 0, pressure: 6, flow: 2 * 1.13 },
@@ -34,7 +42,7 @@ function runtime(saved) {
       let body;
       if (path === '/api/v1/machine/info') body = h.machine;
       else if (path === '/api/v1/devices') body = [{ name: 'DE1 machine', id: 'usb-' + h.machine.serialNumber, type: 'machine', state: 'connected', available: true }];
-      else if (path === '/api/v1/workflow') body = h.workflow;
+      else if (path === '/api/v1/workflow') body = withHostHash(h.workflow);
       else if (path === '/api/v1/machine/state') body = { state: { state: h.state } };
       else if (path === '/api/v1/machine/calibration') {
         if (init.method === 'POST') { posts.push(JSON.parse(init.body)); h.current = JSON.parse(init.body).flowMultiplier; }
@@ -137,7 +145,7 @@ test('the generated page starts Automatic from the live value without a calibrat
   assert.equal(h.status().profile.mode, 'auto'); assert.equal(h.status().profile.manualValue, null);
   assert.equal(h.status().profile.rememberedManual, 2);
   assert.equal(e['manual-value'].value, '2.000', 'the saved Manual value is offered again, not the draft and not the live value');
-  assert.equal(h.stored().machines['s:' + serial].manual['t:Filter3'], 2, 'the draft never replaced the remembered Manual value');
+  assert.equal(rememberedOf(h.stored().machines['s:' + serial], filter), 2, 'the draft never replaced the remembered Manual value');
   assert.equal(e.value.textContent, '×1.000', 'the live value is unchanged');
   assert.match(e['control-help'].textContent, /Saved Manual ×2\.000 is kept/);
   assert.match(e['action-message'].textContent, /It starts from ×1\.000; no change was sent\./);
@@ -176,11 +184,13 @@ test('a restart keeps the remembered Manual under Automatic and only genuinely n
   assert.equal(h.posts.length, 1); assert.ok(h.current > 1.5, 'a genuinely new shot still learns');
   const learned = h.current;
 
-  // Profile switches keep their existing recall; the remembered Manual never seeds Automatic.
+  // Profile switches keep their existing recall; the remembered Manual never seeds Automatic, and a newly discovered
+  // content version is adopted from the live value without a calibration command.
+  const learnedBeforeSwitch = learned;
   h.workflow = { profile: structuredClone(dflow) }; await h.event('workflowUpdated');
-  assert.equal(h.status().profile.mode, 'auto'); assert.equal(h.current, 1);
+  assert.equal(h.status().profile.mode, 'auto'); assert.equal(h.current, learnedBeforeSwitch, 'an unseen content version sends nothing');
   h.workflow = { profile: structuredClone(filter) }; await h.event('workflowUpdated');
-  assert.equal(h.status().profile.mode, 'auto'); assert.equal(h.current, learned);
+  assert.equal(h.status().profile.mode, 'auto'); assert.equal(h.current, learnedBeforeSwitch);
   assert.equal(h.status().profile.rememberedManual, 2);
 });
 
@@ -198,7 +208,7 @@ test('an unacknowledged Auto start claims no success and a reload reads the comm
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(h.status().held, 'storage_ack_timeout'); assert.equal(h.posts.length, 1);
   const committed = h.stored(), record = committed.machines['s:' + serial];
-  assert.equal(record.expected, 1); assert.deepEqual(record.manual, { 't:Filter3': 2 });
+  assert.equal(record.expected, 1); assert.equal(rememberedOf(record, filter), 2);
   const reload = runtime(committed); reload.current = 1; await reload.start();
   assert.equal(reload.status().held, null); assert.equal(reload.status().profile.mode, 'auto');
   assert.equal(reload.status().profile.rememberedManual, 2); assert.equal(reload.posts.length, 0);

@@ -9,7 +9,7 @@ const { buildPlugin } = require('../tools/build-plugin');
 function harness() {
   const calls = [], pushes = [], reports = [];
   const state = { enabled: true, ready: true, stopped: false, held: null, pending: null, unresolvedIntent: null,
-    target: { model: 'DE1Pro', serial: 'target' }, canSetMode: true, context: 'epoch-1', profile: { key: 'filter3', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null }, machines: { 's:target': { expected: .881 } }, decisions: [
+    target: { model: 'DE1Pro', serial: 'target' }, canSetMode: true, context: 'epoch-1', identity: null, profile: { key: 'filter3', hash: 'profile:0123456789abcdef0123', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null, owner: null, legacy: null }, machines: { 's:target': { expected: .881 } }, decisions: [
       { reason: 'new_target', shotId: 'last-shot', historicalMultiplier: .956,
         fit: { fitted: true, multiplier: .881344, coverageSeconds: 4.5, warnings: [] } },
       { reason: 'applied_verified', previous: .956, applied: .881, at: '2026-11-26T12:00:00Z' },
@@ -123,12 +123,13 @@ function browser(h = harness()) {
     Object.defineProperty(elements[match[1]], 'innerHTML', { set() { throw new Error('Never inject remote HTML'); } });
   }
   const messages = [], events = {}, documentEvents = {}, timers = [];
-  const b = { reads: 0, offline: false, cleared: false, failCommand: false, commands: [], recoveries: [],
+  const b = { reads: 0, offline: false, cleared: false, failCommand: false, commands: [], recoveries: [], identities: [],
     model: { value: .75, mode: 'Auto', readAt: '2026-11-26T12:00:00Z',
       lastTarget: .76, lastApplied: .75, coverage: 4.5, shotId: '<img onerror=bad()>', warnings: ['timing_sensitive'],
       warningText: ['Flow timing may affect the estimate.'], resultText: 'The new value was checked on the machine.', supportCode: 'applied_verified',
       target: { model: 'DE1Pro', serial: 'target' }, targetText: 'Detected DE1: DE1Pro · target',
-      profile: { key: 'filter3', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null }, context: 'epoch-1', canSetMode: true } };
+      profileHash: 'profile:0123456789abcdef0123', identity: null, owner: null,
+      profile: { key: 'filter3', hash: 'profile:0123456789abcdef0123', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null }, context: 'epoch-1', canSetMode: true } };
   const document = { hidden: false, getElementById: id => elements[id],
     addEventListener(type, fn) { documentEvents[type] = fn; }, removeEventListener(type) { delete documentEvents[type]; } };
   const window = { parent: { postMessage: m => messages.push(m) }, location: { href: 'http://tablet:8080/api/v1/plugins/test/ui?embed=1' },
@@ -150,7 +151,16 @@ function browser(h = harness()) {
       }
       if (route.endsWith('/mode')) {
         assert.equal(init.method, 'POST'); assert.equal(init.headers['Content-Type'], 'application/json');
-        const command = JSON.parse(init.body); b.commands.push(command);
+        const command = JSON.parse(init.body);
+        if (command.binding === true) {
+          b.identities.push(command);
+          b.model.identity = null; b.model.profile.mode = command.mode;
+          b.model.profile.manualValue = command.mode === 'manual' ? command.value : null;
+          return { ok: true, json: async () => ({ saved: true, resolved: true, profile: b.model.profile.title,
+            profileHash: command.profileHash, mode: command.mode, value: command.value === undefined ? null : command.value,
+            calibrationCommandSent: false }) };
+        }
+        b.commands.push(command);
         if (b.failCommand) throw new Error('Request not confirmed. Refresh before retrying.');
         if (b.commandStatus) return { ok: false, status: b.commandStatus, json: async () => ({ error: 'raw_backend_error_identifier' }) };
         b.model.profile = { ...b.model.profile, mode: command.mode, manualValue: command.mode === 'manual' ? command.value : null };
@@ -653,4 +663,80 @@ test('a failed browser refresh clears the current target claim and keeps a draft
   assert.equal(unknown.elements['target-machine'].textContent, 'No current DE1 detected');
   unknown.offline = true; await unknown.elements.refresh.listeners.click();
   assert.equal(unknown.elements['target-machine'].textContent, 'No current DE1 detected', 'without a last-seen machine the card is explicitly unknown');
+});
+
+test('the model exposes the exact profile hash, its owner and the identity state', async () => {
+  const h = harness();
+  h.state.profile.hash = 'profile:0123456789abcdef0123';
+  h.state.profile.owner = { hash: 'profile:0123456789abcdef0123', title: 'Filter 3', value: 2, machine: 'target', remembered: false };
+  const model = await h.model();
+  assert.equal(model.profileHash, 'profile:0123456789abcdef0123');
+  assert.deepEqual(model.owner, h.state.profile.owner);
+  assert.equal(model.identity, null);
+  const html = h.page().body;
+  assert.match(html, /Profile identity/); assert.match(html, /Manual owner/);
+  assert.match(html, /id="identity-panel"[^>]*hidden/);
+});
+
+test('an optional legacy rebinding is storage-only, names its source and sends no command', async () => {
+  const h = harness();
+  h.state.identity = { reason: 'legacy_manual_rebinding_available', available: true, optional: true,
+    hash: 'profile:0123456789abcdef0123', profileHash: 'profile:0123456789abcdef0123', profileKey: 'filter3',
+    context: 'review-1', title: 'Filter 3', source: 't:Filter 3', serial: 'target', value: 2 };
+  const b = browser(h), e = b.elements;
+  b.model.identity = h.state.identity;
+  await new Promise(resolve => setImmediate(resolve));
+  await b.timers[0]();
+  assert.equal(e['identity-panel'].hidden, false);
+  assert.match(e['identity-summary'].textContent, /profile:0123456789abcdef0123/);
+  assert.match(e['identity-summary'].textContent, /target/);
+  assert.match(e['identity-values'].textContent, /old title-keyed Manual value ×2\.000 under t:Filter 3/);
+  assert.equal(e['identity-manual'].textContent, 'Keep ×2.000 in Manual for this version');
+  assert.equal(e['identity-manual'].disabled, false);
+  await e['identity-manual'].listeners.click();
+  assert.deepEqual(b.identities, [{ binding: true, mode: 'manual', source: 't:Filter 3', context: 'review-1',
+    profileKey: 'filter3', profileHash: 'profile:0123456789abcdef0123', value: 2 }]);
+  assert.equal(b.commands.length, 0, 'a rebinding never sends a calibration command');
+  assert.match(e['action-message'].textContent, /Kept ×2\.000 in Manual for Filter 3\. No calibration change was sent\./);
+  assert.equal(e['identity-panel'].hidden, true);
+});
+
+test('an unsupported host without the profile hash explains what to update and offers no identity action', async () => {
+  const h = harness();
+  h.state.held = 'profile_identity_unavailable'; h.state.canSetMode = false; h.state.profile.hash = null;
+  h.state.identity = { reason: 'profile_identity_unavailable', available: false, hash: null, profileHash: null,
+    profileKey: 'filter3', context: 'review-1', title: 'Filter 3', source: null, serial: 'target', value: null };
+  const model = await h.model();
+  assert.match(model.notice, /does not report a profile content hash/);
+  assert.match(model.notice, /Update Decaid/);
+  assert.match(model.controlsHelp, /Update Decaid so it reports the profile content hash/);
+  assert.equal(model.profileHash, null);
+  const html = h.page().body;
+  assert.match(html, /id="identity-panel"[^>]*hidden/);
+});
+
+test('a staged Manual choice is shown as saved but not applied', async () => {
+  const h = harness();
+  h.state.profile = { key: 'filter3', hash: 'profile:0123456789abcdef0123', title: 'Filter 3', mode: 'manual',
+    manualValue: 2, rememberedManual: 2, awaitingApply: true };
+  const model = await h.model();
+  assert.equal(model.mode, 'Manual ×2.000 saved — not applied yet');
+  assert.equal(model.profile.awaitingApply, true);
+});
+
+test('the optional legacy panel never offers an unbound choice and sends the named source only', async () => {
+  const h = harness();
+  h.state.identity = { reason: 'legacy_manual_rebinding_available', available: true, optional: true,
+    hash: 'profile:0123456789abcdef0123', profileHash: 'profile:0123456789abcdef0123', profileKey: 'filter3',
+    context: 'review-1', title: 'Filter 3', source: 't:Filter 3', serial: 'target', value: 2 };
+  const b = browser(h), e = b.elements;
+  b.model.identity = h.state.identity;
+  await new Promise(resolve => setImmediate(resolve));
+  await b.timers[0]();
+  assert.equal(e['identity-panel'].hidden, false);
+  await e['identity-auto'].listeners.click();
+  assert.deepEqual(b.identities, [{ binding: true, mode: 'auto', source: 't:Filter 3', context: 'review-1',
+    profileKey: 'filter3', profileHash: 'profile:0123456789abcdef0123' }]);
+  assert.equal(b.commands.length, 0);
+  assert.match(e['action-message'].textContent, /Automatic selected for Filter 3\. No calibration change was sent\./);
 });
