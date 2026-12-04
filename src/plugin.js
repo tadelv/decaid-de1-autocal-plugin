@@ -3,14 +3,15 @@ function createPlugin(host) {
   var ID = FLOW_CAL_METADATA.id, VERSION = FLOW_CAL_METADATA.version, STORAGE_KEY = 'calibration-v2';
   var canonicalize = createMeasurementHelpers().canonicalize;
   var models = ['DE1', 'DE1Plus', 'DE1Pro', 'DE1XL', 'DE1Cafe', 'DE1XXL', 'DE1XXXL'];
-  var enabled = false, expectedSerial = '', boundModel = null, stopped = true, ready = false, hydrated = false, held = null;
+  var enabled = false, target = null, stopped = true, ready = false, hydrated = false, held = null;
   var generation = 0, activeKey = null, activeTitle = null, pending = null, waiting = null, retryQueued = false, lastRetry = 0, controlBusy = false;
   var chain = Promise.resolve(), decisions = [], db = empty(), readStops = [];
   var skippedShots = { count: 0, lastShotId: null, lastAt: null, ids: [] };
   var workflowCheck = null, workflowRevision = 0, recovering = false, recovery = null;
   var consentEpoch = 0, observed = null, consentedMode = null;
+  var lastSnapshot = 0, observing = false, observeCooldown = 2000;
   var session = Date.now().toString(36) + '-' + Math.random().toString(36), revision = 0;
-  var ui = createFlowCalibrationUI(host, get, status, function () { return expectedSerial; }, models);
+  var ui = createFlowCalibrationUI(host, get, status, models, uiObserved);
 
   // Fresh versioned storage leaves the legacy 1.x state untouched; no migration is attempted.
   function empty() { return { version: 2, machines: {}, pending: null }; }
@@ -177,23 +178,110 @@ function createPlugin(host) {
       }
     }
   }
+  // The current host exposes the selected machine's identity (info) and a device inventory (devices). Neither proves a
+  // live transport and info is cached/effective, so a snapshot uses both and stays explicitly best effort: the
+  // inventory id brackets the observation and the identity is read inside that bracket.
+  function identity(info) {
+    // A missing or non-string identity reads exactly like an unreadable machine, so it keeps the bounded retry and the
+    // connection guidance instead of inventing an identity from history, settings or the inventory name.
+    if (!info || typeof info.model !== 'string' || typeof info.serialNumber !== 'string' ||
+        !info.model.trim() || !info.serialNumber.trim()) throw new Error('read_failed:/machine/info');
+    if (info.serialNumber === '0') throw new Error('invalid_machine_identity');
+    if (models.indexOf(info.model) < 0) throw new Error('unsupported_machine');
+    return { model: info.model, serial: info.serialNumber };
+  }
+  function same(a, b) { return !!a && !!b && a.model === b.model && a.serial === b.serial; }
+  // One unambiguous connected machine is the only usable current target. An inventory entry names a transport, never
+  // the machine, so it is only a correlation token; an unclear inventory fails closed rather than guessing.
+  async function inventory() {
+    var list = await get('/devices');
+    if (!Array.isArray(list)) throw new Error('machine_inventory_unavailable');
+    var machines = list.filter(function (entry) { return entry && entry.type === 'machine'; });
+    machines.forEach(function (entry) {
+      if (typeof entry.id !== 'string' || !entry.id || typeof entry.available !== 'boolean' ||
+          ['discovered', 'connecting', 'connected', 'disconnecting', 'disconnected'].indexOf(entry.state) < 0) throw new Error('machine_inventory_invalid');
+    });
+    if (machines.some(function (entry) { return entry.state === 'connecting' || entry.state === 'disconnecting'; })) throw new Error('machine_connection_uncertain');
+    var connected = machines.filter(function (entry) { return entry.state === 'connected' && entry.available === true; });
+    if (!connected.length) throw new Error('no_current_machine');
+    if (connected.length > 1) throw new Error('ambiguous_current_machine');
+    return connected[0].id;
+  }
+  // A consistent observation of another DE1 is adopted automatically: the operator asked for discovery and switching
+  // without a machine-confirmation prompt. The generation moves before anything else can, so work prepared for the
+  // previous machine is dead; a pause is never cleared here, because the existing Check again path owns the
+  // acknowledged resume including every skipped shot, and a retained intent is left exactly as it is.
+  function observeTarget(seen) {
+    var next = { model: seen.model, serial: seen.serial };
+    if (same(target, next)) return;
+    var switched = target !== null;
+    target = next;
+    if (!switched) return;
+    generation++; pending = null; recovery = null; ready = false;
+    note('target_changed', { model: next.model, serial: next.serial });
+    if (!held && enabled && !stopped) serialized(function () { return arm(); });
+  }
+  // A new target is observed by more than the next write: an idle machine event or the panel's own read may ask the
+  // controller to look again, so a healthy A -> B switch is followed without a mode action. Both triggers share one
+  // cooldown and never overlap, so a chatty host or a polling panel cannot start a snapshot storm, and the
+  // observation runs on the same serialized chain as every write and acknowledgement.
+  function canObserve() {
+    return enabled && hydrated && !stopped && ready && !held && !pending &&
+      !controlBusy && !recovering && !waiting && !workflowCheck && !observing;
+  }
+  // A routine observation that cannot read a current machine is a lost connection, not a stale target: the context
+  // moves (so drafts and deferred work die), readiness is cleared and the last bound machine is never reported as
+  // current. Nothing resumes implicitly: the existing Check again path owns the hold, exactly as it owns a failed
+  // startup read, and a retained unresolved intent is never cleared, moved or resent here.
+  function lost(reason) {
+    target = null; generation++; pending = null; recovery = null; ready = false;
+    hold(reason);
+  }
+  function observeNow() {
+    if (!canObserve() || Date.now() - lastSnapshot < observeCooldown) return null;
+    observing = true;
+    return serialized(function () {
+      return snapshot().catch(function (error) {
+        if (error.cancelledRead || stopped) return;
+        lost(String(error.message || error));
+      });
+    }).then(function () {
+      // A switch queues its arming pass on the same chain. The caller is answered only once that pass has finished,
+      // so a panel that asked for the observation never renders a half-bound controller.
+      var tail = chain;
+      return tail.then(function () { observing = false; }, function () { observing = false; });
+    }, function () { observing = false; });
+  }
+  // Read-only correlation from the panel: it may say which machine its own bracketed read saw, or that its read
+  // failed, but it never binds, authorizes or values anything itself. Only a disagreement with the bound target
+  // justifies a fresh observation, so a panel poll that agrees stays free.
+  function uiObserved(observation) {
+    if (!canObserve()) return null;
+    if (observation && observation.machine && same(target, observation.machine)) return null;
+    return observeNow();
+  }
   function snapshot() { return readWithRetry(readSnapshot); }
   async function readSnapshot() {
+    lastSnapshot = Date.now();
+    var device = await inventory();
     var info = await get('/machine/info');
-    if (!info || !info.model || !info.serialNumber || String(info.serialNumber) === '0') throw new Error('read_failed:/machine/info');
-    if (models.indexOf(info.model) < 0 || String(info.serialNumber) !== expectedSerial ||
-        (boundModel !== null && info.model !== boundModel)) throw new Error('wrong_machine');
-    boundModel = info.model;
+    var seen = identity(info);
     var workflow = await get('/workflow');
     var machineState = await get('/machine/state');
     var calibration = await get('/machine/calibration');
+    var closing = identity(await get('/machine/info'));
+    // An identity or inventory id that moved inside one observation is discarded: neither machine is trusted from a
+    // read that cannot say which one answered.
+    if (await inventory() !== device) throw new Error('machine_changed');
+    if (!same(seen, closing)) throw new Error('machine_changed');
     if (!grid(calibration.flowMultiplier)) throw new Error('unsupported_live_multiplier');
-    var seen = { serial: String(info.serialNumber), model: info.model, key: key(workflow.profile), title: workflow.profile.title,
+    var observed = { serial: seen.serial, model: seen.model, device: device, key: key(workflow.profile), title: workflow.profile.title,
       state: machineState.state && machineState.state.state,
       safe: safe(machineState.state), value: Math.round(calibration.flowMultiplier * 1000) / 1000 };
+    observeTarget(observed);
     ui.observe(info, calibration.flowMultiplier);
-    observeReview(seen);
-    return seen;
+    observeReview(observed);
+    return observed;
   }
   function record(s) { return db.machines['s:' + s.serial]; }
   function syncProfile(s) {
@@ -226,9 +314,10 @@ function createPlugin(host) {
   }
   async function arm() {
     if (!enabled || stopped || held) return;
-    if (!expectedSerial || expectedSerial === '0') throw new Error('expected_serial_required');
-    if (db.pending !== null) throw new Error('unresolved_write_intent');
     var token = generation, s = await snapshot();
+    // A retained write intent owns the pause. It is reported rather than cleared, moved or resent, and the read above
+    // is what keeps the detected target visible while it is held.
+    if (db.pending !== null) throw new Error('unresolved_write_intent');
     if (stopped || !enabled || held) return;
     // The first valid observation may follow the initial workflow event; later changes still invalidate setup.
     if (token !== generation && activeKey !== s.key) throw new Error('startup_context_changed');
@@ -245,7 +334,7 @@ function createPlugin(host) {
     var final = await snapshot();
     if (stopped || token !== generation || final.key !== s.key || final.value !== s.value || !final.safe) throw new Error('startup_context_changed');
     ready = true;
-    note('armed_for_new_shots', { serial: s.serial, current: s.value, queuedWriteProtection: 'best_effort_only' });
+    note('armed_for_new_shots', { serial: s.serial, model: s.model, current: s.value, queuedWriteProtection: 'best_effort_only' });
     if (m.overrides[manualKey(s.title)] !== undefined) await activate(token);
   }
   async function fenceHistory(m) {
@@ -333,7 +422,7 @@ function createPlugin(host) {
   // part of the very write whose acknowledgement lets the controller resume. A write the host never acknowledges (a
   // crash or unload in flight) is outside that guarantee, which is why the pause is kept unless it is acknowledged.
   function mergeSkipped(record, dryRun) {
-    var m = record && record.machines['s:' + expectedSerial];
+    var m = record && target && record.machines['s:' + target.serial];
     if (!m) return 0;
     var added = 0;
     skippedShots.ids.forEach(function (id) {
@@ -345,13 +434,14 @@ function createPlugin(host) {
     if (!alive(token)) return;
     var full = await readWithRetry(function () { return get('/shots?ids=' + encodeURIComponent(id) + '&order=desc'); });
     if (!Array.isArray(full) || full.length !== 1 || String(full[0].id) !== id) throw new Error('shot_unavailable');
-    var shot = full[0], machine = shot.workflow && shot.workflow.machine;
-    if (!machine || machine.provenanceStatus !== 'captured' || String(machine.serialNumber) !== expectedSerial || machine.model !== boundModel) {
+    var shot = full[0], machine = shot.workflow && shot.workflow.machine, bound = target;
+    if (!machine || machine.provenanceStatus !== 'captured' || !bound ||
+        String(machine.serialNumber) !== bound.serial || machine.model !== bound.model) {
       note('wrong_shot_machine', { shotId: id }); return;
     }
     if (!grid(machine.flowCalibration)) { note('unsupported_historical_multiplier', { shotId: id }); return; }
     var programKey = key(shot.workflow.profile), stamp = order(shot.timestamp);
-    var m = db.machines['s:' + expectedSerial];
+    var m = db.machines['s:' + bound.serial];
     if (m.consumed.indexOf(id) >= 0 || stamp <= m.highWater || (typeof m.recoveryCutoff === 'number' && stamp <= m.recoveryCutoff)) {
       note('old_or_duplicate_shot', { shotId: id }); return;
     }
@@ -368,14 +458,14 @@ function createPlugin(host) {
     note(fit.fitted ? 'new_target' : 'no_fit', { shotId: id, shotTimestamp: shot.timestamp,
       historicalMultiplier: machine.flowCalibration, fit: fit });
     if (!fit.fitted || !alive(token) || activeKey !== programKey) return;
-    pending = { token: token, serial: expectedSerial, key: programKey, target: fit.multiplier, shotId: id, kind: 'learning' };
+    pending = { token: token, serial: bound.serial, key: programKey, target: fit.multiplier, shotId: id, kind: 'learning' };
     await apply();
   }
   async function activate(token) {
     if (!alive(token)) return;
     var original = activeKey, owned = pending;
     var s = await snapshot();
-    if (!await check(s, token, { key: activeKey, serial: expectedSerial })) return;
+    if (!await check(s, token, { key: activeKey, serial: s.serial })) return;
     // The check awaited: a controller or profile change since that reading must not install an authorization, and
     // neither may a continuation whose authorization slot has since been taken by a newer one.
     if (!alive(token) || activeKey !== original || s.key !== activeKey || pending !== owned) return;
@@ -409,7 +499,7 @@ function createPlugin(host) {
       var m = record(s), manual = body.mode === 'manual' ? Math.round(body.value * 1000) / 1000 : undefined;
       if (manual !== undefined) {
         // A Manual choice may still not overwrite a value the machine changed outside this plugin.
-        if (!await check(s, token, { key: activeKey, serial: expectedSerial })) return;
+        if (!await check(s, token, { key: activeKey, serial: s.serial })) return;
         if (m.overrides[manualKey(s.title)] === manual) {
           if (pending) await activate(token);
           code = pending ? 202 : 200; result = { saved: true, profile: s.title, mode: body.mode, waiting: code === 202 }; return;
@@ -419,7 +509,7 @@ function createPlugin(host) {
         // settled first and the starting value is read again; nothing is recalled and nothing is sent.
         await settleWorkflow();
         s = await snapshot();
-        if (!alive(token) || body.context !== context() || s.key !== activeKey || s.serial !== expectedSerial) {
+        if (!alive(token) || body.context !== context() || s.key !== activeKey) {
           code = 409; result = { error: 'stale_context' }; return;
         }
         if (!s.safe) { code = 409; result = { error: 'machine_busy' }; return; }
@@ -480,8 +570,15 @@ function createPlugin(host) {
     })
       .finally(function () { controlBusy = false; ui.changed(); });
   }
+  // A machine that could not be identified, or whose inventory is unclear, is retried by the explicit Check again
+  // request exactly like an exhausted connection read.
+  function retryable(reason) {
+    return String(reason).indexOf('read_failed:') === 0 ||
+      ['machine_inventory_unavailable', 'machine_inventory_invalid', 'machine_connection_uncertain', 'no_current_machine',
+        'ambiguous_current_machine', 'invalid_machine_identity', 'unsupported_machine', 'machine_changed'].indexOf(reason) >= 0;
+  }
   function canRetryRead() {
-    return enabled && !stopped && hydrated && (String(held).indexOf('read_failed:') === 0 ||
+    return enabled && !stopped && hydrated && (retryable(held) ||
       ['enable_only_while_idle', 'startup_context_changed'].indexOf(held) >= 0) &&
       db.pending === null && !waiting && !controlBusy && !recovering && !workflowCheck;
   }
@@ -510,7 +607,7 @@ function createPlugin(host) {
         function matches(seen) {
           var m = record(seen), mode = m && m.overrides[manualKey(seen.title)] !== undefined ? 'manual' : 'auto';
           return enabled && !stopped && hydrated && generation === token && held === paused && db.pending === null &&
-            seen.safe && seen.serial === expectedSerial && seen.key === s.key && seen.value === s.value &&
+            seen.safe && seen.serial === (target ? target.serial : '') && seen.key === s.key && seen.value === s.value &&
             (selected === null || activeKey === selected && seen.key === selected) &&
             (!accept || body.context === reviewContext() && seen.value === reviewed.value && mode === reviewed.mode);
         }
@@ -748,13 +845,13 @@ function createPlugin(host) {
       .finally(function () { controlBusy = false; recovering = false; ui.changed(); });
   }
   function status() {
-    var m = db.machines['s:' + expectedSerial], manual = m && m.overrides ? m.overrides[manualKey(activeTitle)] : undefined;
+    var m = target && db.machines['s:' + target.serial], manual = m && m.overrides ? m.overrides[manualKey(activeTitle)] : undefined;
     var remembered = m && m.manual ? m.manual[manualKey(activeTitle)] : undefined;
     return { plugin: { id: ID, version: VERSION }, enabled: enabled, ready: ready, stopped: stopped,
       canSetMode: canSetMode(), canRetryRead: canRetryRead(), context: context(),
       profile: activeKey ? { key: activeKey, title: activeTitle, mode: manual === undefined ? 'auto' : 'manual',
         manualValue: manual === undefined ? null : manual, rememberedManual: remembered === undefined ? null : remembered } : null,
-      calibrationWritesAllowed: enabled && ready && !stopped && !held, expectedSerial: expectedSerial,
+      calibrationWritesAllowed: enabled && ready && !stopped && !held, target: target ? { model: target.model, serial: target.serial } : null,
       fitMethod: 'fixed_zero_lag_v2', gain: 1, perShotCap: null, bounds: [0.35, 2], deadband: 0.01,
       queuedWriteProtection: 'best_effort_only', persistentManualOverride: true,
       held: held, pending: pending, unresolvedIntent: db.pending, recovery: recovery,
@@ -772,7 +869,7 @@ function createPlugin(host) {
     id: ID, version: VERSION,
     onLoad: function (settings) {
       stopped = false; enabled = !!settings && settings.Enabled === true;
-      expectedSerial = settings && typeof settings.ExpectedSerial === 'string' ? settings.ExpectedSerial.trim() : '';
+      // No settings value selects, blocks or authorizes a machine: the connected DE1 is discovered read-only.
       try { host.storage({ type: 'read', key: STORAGE_KEY, namespace: ID }); }
       catch (error) { hold('storage_read_failed'); }
     },
@@ -816,6 +913,8 @@ function createPlugin(host) {
         // An explicit wrapper: serialized work is handed its predecessor's fulfillment value, which is never a reading.
         return serialized(function () { return apply(); }).finally(function () { retryQueued = false; });
       }
+      // An idle machine with no authorization to run is still a chance to notice a different connected DE1.
+      if (event.name === 'stateUpdate') return observeNow();
     },
     __httpRequestHandler: function (request) {
       if (request.endpoint === 'mode') return modeRequest(request);

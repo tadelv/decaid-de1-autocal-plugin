@@ -4,7 +4,7 @@ A [Decaid](https://decentespresso.com/docs/how_to_install_skins_or_plugins_on_de
 
 **It changes the machine's calibration, which can affect flow-controlled extraction — not only the chart.** Use it between shots with the machine idle, and wait for each change to finish before starting the next shot. Its checks cannot cancel a change already queued by Decaid. Current version: **2.0.4**.
 
-New here? Start at [Installation and setup](#installation-and-setup). [Release notes](docs/RELEASE-2.0.4.md), [UI details](docs/UI.md) and the technical sections below are for the parts you only need once something looks wrong.
+New here? Start at [Installation and setup](#installation-and-setup). The [2.0.4 release record](docs/RELEASE-2.0.4.md) is the original, pre-discovery release record; current setup is governed by this README and the [UI details](docs/UI.md). The technical sections below are for the parts you only need once something looks wrong.
 
 ## Installation and setup
 
@@ -23,18 +23,15 @@ New here? Start at [Installation and setup](#installation-and-setup). [Release n
 
 The [Decaid documentation for installing plugins](https://decentespresso.com/docs/how_to_install_skins_or_plugins_on_decaid) shows the same screen. A ZIP alternative is described [below](#other-ways-to-install-and-to-update).
 
-### 2. Pin your machine and allow changes
+### 2. Allow changes on the connected machine
 
-Open the plugin's settings (same Plugins section → Auto Flow Calibration settings). There are only two settings:
+Open the plugin's settings (same Plugins section → Auto Flow Calibration settings). There is one setting:
 
 | Setting | Default | What to do |
 |---|---|---|
-| **DE1 serial number** | empty | Type the **exact** serial number of your own DE1. |
-| **Enable calibration changes** | **off** | Turn it **on**. While it is off, nothing is written. |
+| **Enable flow calibration** | **off** | Turn it **on**. While it is off, nothing is written. |
 
-To find the reported serial, open `http://localhost:8080/api/v1/machine/info` in a browser **on the tablet running Decaid**. This is a read-only page. Copy the `serialNumber` value for your connected DE1, without quotation marks. If the page fails or the number is missing, check the DE1 connection before continuing.
-
-The plugin does not fill this setting automatically yet. Leave it blank until you have verified the connected machine: a blank or mismatched serial prevents calibration changes.
+There is no serial number to type. The plugin reads the machine Decaid currently has connected and shows it read-only in the calibration panel as **Detected DE1: model · serial**. If no supported DE1 can be identified, the panel says **No current DE1 detected** and calibration stays inactive; connect the DE1, then tap **Check again**.
 
 Turn this on while the machine is idle and no shot is running.
 
@@ -56,7 +53,7 @@ You can switch back and forth. A saved Manual value stays remembered and offered
 
 Read the panel's mode line before you use the machine normally:
 
-- Look for **Automatic — adjusts after usable shots** (or **Manual — keep ×…**), a multiplier reading, and **no connection, pause or pending-change warning**. The mode line alone does not prove that the latest read succeeded.
+- Look for **Automatic — adjusts after usable shots** (or **Manual — keep ×…**), a read-only **Detected DE1**, a multiplier reading, and **no connection, pause or pending-change warning**. The mode line alone does not prove that the latest read succeeded.
 - **Calibration is off** means changes are disabled; **Connecting to your machine…** means it is not ready to calibrate. Check the settings or connection before expecting automatic updates.
 - **Waiting for the machine to be idle** or **Wait for the current change to finish.** means a change may still be pending. Wait before starting another shot; use the troubleshooting section if it does not clear.
 
@@ -66,7 +63,7 @@ Do not start a shot, switch profiles or machines, or edit the calibration on the
 
 ### What "learning" actually means
 
-Auto is per profile: the plugin records a multiplier for each profile it saw a usable shot on, and only that profile's later shots are used to refine it. One usable shot can produce a full update; there is no fixed small-step limit. It needs usable scale and machine data, checks for a safe machine state before requesting a change, and deliberately leaves differences smaller than 0.010 alone. **Not every shot will be accepted, and a new value will not always appear immediately.** A skipped shot is normal; the panel says so under More details. A connected scale is required for this, and the machine must be the pinned DE1.
+Auto is per profile: the plugin records a multiplier for each profile it saw a usable shot on, and only that profile's later shots are used to refine it. One usable shot can produce a full update; there is no fixed small-step limit. It needs usable scale and machine data, checks for a safe machine state before requesting a change, and deliberately leaves differences smaller than 0.010 alone. **Not every shot will be accepted, and a new value will not always appear immediately.** A skipped shot is normal; the panel says so under More details. A connected scale is required for this. Shots recorded on another DE1 are rejected.
 
 ### Other ways to install, and to update
 
@@ -88,27 +85,31 @@ Start with **Check again** in the panel: it re-reads the machine and the profile
 
 | What you see | What it means |
 |---|---|
-| **Calibration is off** / *Turn on Enable calibration changes…* | The master switch in the plugin settings is off. |
-| *Enter your DE1 serial number in the plugin settings first.* | The serial field is blank. |
-| *Connect the DE1 selected in the plugin settings before continuing.* | The connected machine (or its model) does not match the serial in the plugin settings. |
+| **Calibration is off** / *Turn on Enable flow calibration…* | The master switch in the plugin settings is off. |
+| *No current DE1 could be verified* / **No current DE1 detected** | No single supported DE1 is connected and identifiable. Check the connection, then tap **Check again**. Calibration is inactive and nothing is sent. |
+| *This machine is not supported* | The connected machine is not a traditional DE1 (for example Bengle). Connect a supported DE1 instead. |
+| *A different DE1 was detected* | The connected machine changed. Calibration follows the connected DE1 automatically; check the value before changing it. |
+| *More than one DE1 is connected* / *The DE1 connection is still changing* | The target is ambiguous, so calibration stays inactive until one DE1 is connected steadily. |
 | **Waiting for the machine to be idle** / *Wait for the current change to finish.* | A change is still in progress, or the machine is not idle. Wait. |
 | *The value on your machine was changed outside this plugin.* | The DE1's calibration was edited elsewhere. The plugin will not silently overwrite it. |
 | **Calibration paused** | Open the panel and tap **Check again**; review any recovery panel before confirming. See below. |
 
 While calibration is paused, shots are **not** evaluated, learned from or applied. The panel says so and counts the shots it skipped; those shots are excluded from later learning.
 
-**Temporary connection failures.** The controller retries a failed machine observation up to three times, with 0.5-second and 1-second waits. Each GET has a 5-second deadline; a complete observation can take longer. An initially unavailable machine identity is retried, but a positively different machine or unsupported model still blocks changes. If the attempts run out, check the connection and tap **Check again** to retry without restarting or deleting data. Polling the panel alone never rearms calibration.
+**Temporary connection failures.** The controller retries a failed machine observation up to three times, with 0.5-second and 1-second waits. Each GET has a 5-second deadline; a complete observation can take longer. An initially unavailable machine identity is retried; a missing, zero, ambiguous or unsupported identity leaves calibration inactive with an actionable message and no command. If the attempts run out, check the connection and tap **Check again** to retry without restarting or deleting data. A connection that is lost while the plugin is running pauses calibration the same way and the last bound DE1 is no longer reported as current; polling the panel never rearms a paused controller.
+
+**Switching machines.** There is no machine confirmation to accept. When a different DE1 is connected, the plugin re-reads it, uses that DE1's own saved record (or adopts its live value on a first visit) and sends no calibration command for the change. Work prepared for the previous machine is discarded, including a draft in the open panel, and a change that was already sent but not confirmed stays paused for its own machine: it is never cleared, moved or resent by the switch. A healthy switch is followed automatically: machine events and the panel's own reading both ask the controller to look again (at most once every two seconds), so a DE1 connected while the plugin is idle is adopted without a mode action. A pause never resumes that way; tap **Check again** to resume from the detected machine, and the existing recovery confirmation for an unresolved write still applies.
 
 **A value changed outside the plugin.** Tap **Check again**, review the machine and current value, then confirm **Use ×… and resume**. No machine calibration command is sent. Auto starts from that value and keeps its remembered Manual value; Manual saves the current value as its new Manual choice, replacing the previous one. Other profiles' choices are kept. Old shots are excluded; new usable shots can teach Auto again.
 
-**A genuinely unresolved machine write.** This still needs confirmation that the previous operation finished. **Check again** shows the profile's mode, the multiplier that was requested and the value the machine reports now; they may differ. If the pinned machine is idle, you can review the profile that is active now, even when it changed while the plugin was checking its last change. The panel names that case, and the earlier request is kept only in the recovery record — it is never applied to the profile shown or sent again. After independently confirming the previous change has finished, you can keep the current value:
+**A genuinely unresolved machine write.** This still needs confirmation that the previous operation finished. **Check again** shows the profile's mode, the multiplier that was requested and the value the machine reports now; they may differ. If the DE1 that holds the paused change is idle and connected, you can review the profile that is active now, even when it changed while the plugin was checking its last change. The panel names that case, and the earlier request is kept only in the recovery record — it is never applied to the profile shown or sent again. After independently confirming the previous change has finished, you can keep the current value:
 
 - **An Auto profile stays Auto.** The checked value becomes that profile's new starting point and expected machine value. Recovery itself sends **no** calibration command, does not recall the old requested value and does not mark the old attempt as verified. Only a genuinely new shot after recovery can teach Auto again; a delayed pre-recovery shot is excluded.
 - **A Manual profile stays Manual.** Its saved manual value is replaced with the checked value, and its automatic record is kept for a later explicit Auto.
 
 Other profiles, machine values and histories are preserved; the ledger is not reset. A profile change during verification is therefore reviewable instead of a dead end, but nothing resumes automatically: a matching number is never enough, no older command is resent, and a recovery prepared for one profile cannot be completed under another active profile.
 
-**What recovery cannot do.** The confirmation is a supervised decision, not proof that the host queue is empty: a matching number cannot prove an earlier queued command finished, and clearing the paused record cannot cancel a command already sent. Recovery still needs valid saved data and the selected DE1; storage failures and wrong-machine checks cannot be dismissed by a connection retry. If retrying does not help, or you cannot establish that an earlier machine command finished, **turn Enable calibration changes off** and report what the panel shows under **More details → Support code**. Do not delete the shared calibration data to clear a pause: that can erase every profile's choices without resolving the cause. Reinstalling is not a reliable recovery procedure.
+**What recovery cannot do.** The confirmation is a supervised decision, not proof that the host queue is empty: a matching number cannot prove an earlier queued command finished, and clearing the paused record cannot cancel a command already sent. Recovery still needs valid saved data and the same DE1; storage failures and wrong-machine checks cannot be dismissed by a connection retry. If retrying does not help, or you cannot establish that an earlier machine command finished, **turn Enable flow calibration off** and report what the panel shows under **More details → Support code**. Do not delete the shared calibration data to clear a pause: that can erase every profile's choices without resolving the cause. Reinstalling is not a reliable recovery procedure.
 
 On Android, closing the keyboard can leave the panel too small until you scroll it. That is a known workaround for this version.
 
@@ -128,7 +129,7 @@ External edits pause application until explicitly reviewed. Ambiguous machine-wr
 - Bounded read deadlines and retries for complete machine snapshots, workflow and history reads; no calibration POST retries.
 - **Check again** can explicitly retry an exhausted connection or interrupted setup without a reinstall.
 - Explicit current-value acceptance for outside edits without an unresolved machine write; no reset, replay or extra calibration command.
-- Existing unresolved-write confirmation, machine pin, mode preservation, storage acknowledgement and fresh context checks remain.
+- Existing unresolved-write confirmation, detected-target validation, mode preservation, storage acknowledgement and fresh context checks remain.
 
 ## What changed in 2.0.3
 
@@ -143,11 +144,11 @@ External edits pause application until explicitly reviewed. Ambiguous machine-wr
 
 ## Storage, migration and retired updater
 
-**No old-settings migration is provided, as requested by the sole operator.** The v2 ledger uses the new `calibration-v2` key in the original plugin namespace. The old 1.x `state` entry is left untouched; temporary `-updater` state is not imported. Configure the serial and enable explicitly. Existing old settings are not a substitute for the new serial pin. First arming adopts the current live multiplier and fences existing shot history without a calibration command.
+**No old-settings migration is provided, as requested by the sole operator.** The v2 ledger uses the new `calibration-v2` key in the original plugin namespace. The old 1.x `state` entry is left untouched; temporary `-updater` state is not imported. Enable the plugin explicitly. Any retained old serial setting is ignored: it neither blocks nor authorizes the detected machine. First arming adopts the current live multiplier and fences existing shot history without a calibration command.
 
 A 2.0.2 ledger loads unchanged: a valid active Manual choice is always what the remembered value reports — even when a memory map written by an earlier 2.0.3 start is preserved across a 2.0.2 round trip without that entry — and is stored additively, with no new key or required schema change.
 
-Do not run the temporary **`auto-flow-cal-updater.reaplugin`** alongside the original plugin. Its separate identity was only a testing arrangement and is not the release product. During a supervised replacement, disable it first; remove it only after the original-ID plugin is verified ready. Keep state backups. A source-only downgrade is not a safe rollback.
+**History:** the temporary **`auto-flow-cal-updater.reaplugin`** was only a testing arrangement with a separate identity; it is retired and is not part of the release product. During the supervised replacement it had to be disabled before the original-ID plugin was confirmed ready. Keep state backups; a source-only downgrade is not a safe rollback.
 
 ## Read-only inspection
 
@@ -158,7 +159,7 @@ GET /api/v1/plugins/auto-flow-cal.reaplugin/ui
 GET /api/v1/plugins/auto-flow-cal.reaplugin/view
 ```
 
-`status` reads memory only. `view` independently reads the selected machine; while an intent or outside change is held, it also reviews current workflow/state for recovery. `skin` and `ui` render cached data and declarations. These GETs never clear an intent or send calibration commands. Explicit POST `mode` selects Manual/Auto — Automatic rebases only that profile's starting value to the live reading and sends nothing, while Manual keeps its guarded application — and POST `recover` offers `retry_read` for read/setup failures, `accept_current` with `confirmCurrent: true` for reviewed outside changes without an intent, and the existing operator-confirmed write recovery. The first two cannot bypass a retained write intent; all resume paths send no calibration command. Current-value acceptance keeps the profile's mode. A differing read-back needs the explicit `action: 'reload_current'` discriminator; an older matching-only request without it keeps the 2.0.1 Manual behavior and fails clearly on a mismatch. Both preserve target, context, idle and persistence guards.
+`status` reads memory only and reports the detected target (`target`) as model and serial without any write authority. `view` independently reads the connected machine; while an intent or outside change is held, it also reviews current workflow/state for recovery. `skin` and `ui` render cached data and declarations. These GETs never clear an intent or send calibration commands. Explicit POST `mode` selects Manual/Auto — Automatic rebases only that profile's starting value to the live reading and sends nothing, while Manual keeps its guarded application — and POST `recover` offers `retry_read` for read/setup failures, `accept_current` with `confirmCurrent: true` for reviewed outside changes without an intent, and the existing operator-confirmed write recovery. The first two cannot bypass a retained write intent; all resume paths send no calibration command. Current-value acceptance keeps the profile's mode. A differing read-back needs the explicit `action: 'reload_current'` discriminator; an older matching-only request without it keeps the 2.0.1 Manual behavior and fails clearly on a mismatch. Both preserve target, context, idle and persistence guards.
 
 ## Development
 
@@ -174,7 +175,7 @@ npm run fit:offline -- --v2          # current zero-lag fitter, offline sanitize
 
 Current controller and UI tests run against the real compiled bundle. Frozen 1.4 code lives under `test/legacy/` only, with explicitly named legacy tests and `tools/legacy-why-skip.js` for historical diagnostics; it is not bundled. Sanitized real-shot fixtures contain no machine identity or personal shot metadata. The separate historical [observer](observer/README.md) remains research tooling, not a second calibration writer.
 
-Release tags must match the manifest (`v2.0.4`). The workflow prepares **drafts only**; publication requires operator approval. [2.0.4 release notes and validation limits](docs/RELEASE-2.0.4.md); the [2.0.3 notes](docs/RELEASE-2.0.3.md), the [2.0.2 recovery notes](docs/RELEASE-2.0.2.md) and the earlier [2.0.1 hotfix notes](docs/RELEASE-2.0.1.md) remain historical. [Recorded supervised-trial evidence](docs/trial-results.md).
+Release tags must match the manifest (`v2.0.4`). The workflow prepares **drafts only**; publication requires operator approval. [2.0.4 release record and validation limits](docs/RELEASE-2.0.4.md) is the original, pre-discovery record and keeps its serial-pin setup text; the detected-target setup described here and in the UI notes is the current one. The [2.0.3 notes](docs/RELEASE-2.0.3.md), the [2.0.2 recovery notes](docs/RELEASE-2.0.2.md) and the earlier [2.0.1 hotfix notes](docs/RELEASE-2.0.1.md) remain historical. [Recorded supervised-trial evidence](docs/trial-results.md).
 
 The earlier Design and Implementation Plan describe 1.x and remain historical references. The current behavior and limitations are documented here, in the UI notes and regression tests.
 

@@ -67,3 +67,17 @@ test('every setting carries a type, a label and a description', () => {
     }
   }
 });
+
+test('the settings offer one plain master switch for automatic discovery', () => {
+  // #3: the typed serial pin and the obsolete temporary-plugin warning are gone. The
+  // connected DE1 is detected automatically, so no setting may ask for a serial.
+  assert.deepEqual(Object.keys(manifest.settings), ['Enabled']);
+  const enabled = manifest.settings.Enabled;
+  assert.equal(enabled.type, 'boolean');
+  assert.equal(enabled.default, false, 'master opt-in stays off by default');
+  assert.match(enabled.label, /Enable flow calibration/);
+  assert.ok(enabled.description.length > 0);
+  assert.ok(!/serial/i.test(JSON.stringify(manifest)), 'no serial entry or serial instruction survives');
+  assert.ok(!/temporary|updater|second plugin|alongside/i.test(JSON.stringify(manifest.settings)),
+    'no obsolete temporary/second-plugin warning');
+});
