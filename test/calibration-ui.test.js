@@ -701,18 +701,44 @@ test('an optional legacy rebinding is storage-only, names its source and sends n
   assert.equal(e['identity-panel'].hidden, true);
 });
 
-test('an unsupported host without the profile hash explains what to update and offers no identity action', async () => {
+test('an unreadable profile identity explains what to update and offers no identity action', async () => {
   const h = harness();
   h.state.held = 'profile_identity_unavailable'; h.state.canSetMode = false; h.state.profile.hash = null;
   h.state.identity = { reason: 'profile_identity_unavailable', available: false, hash: null, profileHash: null,
     profileKey: 'filter3', context: 'review-1', title: 'Filter 3', source: null, serial: 'target', value: null };
   const model = await h.model();
-  assert.match(model.notice, /does not report a profile content hash/);
+  assert.match(model.notice, /does not report a usable profile content hash/);
   assert.match(model.notice, /Update Decaid/);
-  assert.match(model.controlsHelp, /Update Decaid so it reports the profile content hash/);
+  assert.match(model.controlsHelp, /Update Decaid/);
   assert.equal(model.profileHash, null);
+  assert.equal(model.compatibility, null, 'an unreadable hash is not name-based compatibility mode');
   const html = h.page().body;
   assert.match(html, /id="identity-panel"[^>]*hidden/);
+});
+
+test('name-based compatibility mode is labelled and names its weaker identity', async () => {
+  const h = harness();
+  h.state.profile = { key: 'filter3', hash: null, title: 'Filter 3', mode: 'auto', compatibility: 'name',
+    manualValue: null, rememberedManual: null };
+  h.state.identity = null;
+  const model = await h.model();
+  assert.equal(model.compatibility, 'name');
+  assert.equal(model.profileHash, null);
+  assert.match(model.notice, /Name-based compatibility mode/);
+  assert.match(model.notice, /exact name/);
+  assert.match(model.notice, /two profiles with the same name share that value/);
+  assert.match(model.notice, /a renamed profile starts Automatic while the old name keeps its own value/,
+    'a rename is a new identity in this mode, never a kept value');
+  assert.ok(!/Renaming a profile keeps its Manual value/.test(model.notice), 'the hash-mode rename rule is not shown here');
+  assert.match(model.controlsHelp, /exact name/);
+  assert.equal(model.canSetMode, true, 'compatibility mode still offers the normal controls');
+  const b = browser(h), e = b.elements;
+  b.model.profile = h.state.profile; b.model.compatibility = 'name';
+  b.model.profileHash = null; b.model.notice = model.notice;
+  await new Promise(resolve => setImmediate(resolve));
+  await b.timers[0]();
+  assert.match(e['identity'].textContent, /Name-based compatibility mode/);
+  assert.equal(e['identity-panel'].hidden, true, 'no hash means no legacy rebinding panel');
 });
 
 test('a staged Manual choice is shown as saved but not applied', async () => {
