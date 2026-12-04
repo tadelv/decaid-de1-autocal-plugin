@@ -23,11 +23,12 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       unsupported_live_multiplier: 'The machine value is outside the supported range.',
       unresolved_write_intent: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_outcome_unresolved: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
-      write_verification_failed: 'The last change could not be checked on the machine. Do not retry yet; tap Check again to review recovery.'
+      write_verification_failed: 'The last change could not be checked on the machine. Do not retry yet; tap Check again to review recovery.',
+      profile_identity_unavailable: 'This Decaid version does not report a profile content hash. Update Decaid to the version that adds the profile identity field, then tap Check again. No calibration change was sent.'
     };
     if (typeof messages[reason] === 'string') return messages[reason];
     if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read. Check its connection, then tap Check again to resume.';
-    if (String(reason).indexOf('storage_') === 0 || reason === 'invalid_saved_state') return 'The saved settings could not be safely loaded or saved. Check the support code below.';
+    if (String(reason).indexOf('storage_') === 0 || reason === 'invalid_saved_state') return 'The saved settings could not be safely loaded, saved or confirmed, so calibration stays paused. Restart Decaid so the plugin re-reads them; no calibration change was sent.';
     return 'Calibration needs attention. Check the support code below before continuing.';
   }
   function resultMessage(reason) {
@@ -36,12 +37,14 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       reads_resumed: 'Connection restored. No calibration change was sent.',
       recovered_manual: 'The checked value was kept in Manual. No new calibration change was sent.',
       recovered_auto: 'The checked value was kept in Automatic as the new starting value. No new calibration change was sent.',
+      profile_identity_resolved: 'Your choice for this profile version was saved. No calibration change was sent.',
       auto_started_from_current: 'Automatic starts from the current machine value. No new calibration change was sent.',
       armed_for_new_shots: 'Ready for your next shot.', applied_verified: 'The new value was checked on the machine.',
       no_write_needed: 'The value is close enough; no change was needed.', new_target: 'A new value was estimated from the last shot.',
       no_fit: 'Not enough usable shot data to suggest a new value.', manual_shot_ignored: 'Manual mode kept your chosen value.',
       profile_mode_saved: 'Your choice was saved for this profile.', deferred_busy: 'Waiting until the machine is idle.',
       old_or_duplicate_shot: 'An already processed shot was ignored.', wrong_shot_machine: 'The shot did not identify the selected machine.',
+      auto_adopted_current: 'This profile version now uses Automatic from the current value. No calibration change was sent.',
       shot_skipped_while_paused: 'A shot arrived while calibration was paused; it was not evaluated or learned.'
     };
     return typeof messages[reason] === 'string' ? messages[reason] : reason ? 'See the support code for more information.' : 'No recent update.';
@@ -88,11 +91,13 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     var fitted = decisions.find(function (d) { return d.reason === 'new_target' && d.fit && d.fit.fitted; });
     var applied = decisions.find(function (d) { return d.reason === 'applied_verified'; });
     var profile = s.profile || null, manual = profile && profile.mode === 'manual';
+    var identity = s.identity || null;
     var skipped = s.shotsSkippedWhilePaused || { active: !!s.held, count: 0, lastShotId: null, lastAt: null };
     var remembered = profile && typeof profile.rememberedManual === 'number' ? profile.rememberedManual : null;
     var mode = s.held ? 'Calibration paused' : s.stopped ? 'Calibration stopped' : !s.enabled ? 'Calibration is off'
       : !s.ready ? 'Connecting to your machine…' : s.unresolvedIntent ? 'Checking the last change…'
       : s.pending ? (manual ? 'Manual ×' + profile.manualValue.toFixed(3) + ' saved — not applied yet' : 'Waiting for the machine to be idle')
+      : manual && profile.awaitingApply ? 'Manual ×' + profile.manualValue.toFixed(3) + ' saved — not applied yet'
       : manual ? 'Manual — keep ×' + profile.manualValue.toFixed(3) : 'Automatic — adjusts after usable shots';
     var known = s.target || null;
     // Only the panel's own bracketed reading, correlated with a connected inventory machine, is current. The
@@ -112,7 +117,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         ' is not verified now. Check its connection, then tap Check again.'
       : 'No current DE1 detected. Connect a supported DE1, then tap Check again.';
     var help = !s.enabled ? 'Turn on Enable flow calibration in the plugin settings to edit values.'
-      : s.held ? 'Check the pause message before changing calibration.'
+      : s.held ? (identity && identity.available === false ? 'Update Decaid so it reports the profile content hash, then tap Check again.' : 'Check the pause message before changing calibration.')
       : !s.ready || s.stopped ? (detected ? 'Wait until the detected DE1 is connected and calibration is ready.' : unknown)
       : unavailable || !number(value) ? (detected ? 'Check the machine connection, then tap Check again.'
         : !cache.readAt && !cache.error ? 'Checking the machine…' : unknown)
@@ -129,6 +134,8 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       lastDetected: lastDetected ? { model: lastDetected.model, serial: lastDetected.serial } : null,
       targetText: detected ? 'Detected DE1: ' + (detected.model ? detected.model + ' · ' : '') + detected.serial : 'No current DE1 detected',
       recovery: s.recovery || null, recoveryText: recoveryMessage(s.recovery), verificationFailure: s.verificationFailure || null,
+      identity: identity, profileHash: profile ? profile.hash || null : null,
+      owner: profile ? profile.owner || null : null, legacy: profile ? profile.legacy || null : null,
       shotsSkipped: skipped,
       profile: profile, context: s.context || null, canRetryRead: s.canRetryRead === true,
       canSetMode: s.canSetMode === true && !unavailable && number(value),
@@ -256,14 +263,15 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         'h1{font-size:24px;margin:0 0 6px;line-height:1.2}.muted{color:var(--muted);font-size:15px;line-height:1.45;margin:0}.value{font-size:56px;line-height:1.15;font-weight:700;letter-spacing:-2px;margin:12px 0 0;font-variant-numeric:tabular-nums}' +
         '#mode{margin:12px 0;font-size:17px;font-weight:600}dl{margin:0}dl>div{display:flex;justify-content:space-between;gap:16px;padding:8px 0;border-top:1px solid var(--line);font-size:17px}dt{color:var(--muted)}dd{margin:0;text-align:right;overflow-wrap:anywhere;min-width:0}' +
         'form{margin:12px 0}label{display:block;font-size:15px;margin-bottom:8px}.controls{display:grid;grid-template-columns:64px minmax(75px,1fr) minmax(100px,1.4fr);gap:8px}input{min-width:0;width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);padding:8px;font:18px Inter,system-ui,sans-serif}button:disabled,input:disabled{opacity:.55;cursor:default}#action-message:empty{display:none}#action-message{margin-top:8px}#recovery-panel{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px}#recovery-confirm{width:auto;margin-right:8px}#recovery-panel[hidden]{display:none}' +
-        '#message{margin-top:8px}#message:empty{display:none}details{margin-top:8px}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-size:16px}summary::before{content:"›";font-size:22px;margin-right:8px}details[open]>summary::before{transform:rotate(90deg)}footer{margin-top:12px}nav{display:flex;gap:12px;margin-top:14px;position:sticky;bottom:0;background:var(--bg);padding-top:8px}button{flex:1;min-height:48px;padding:10px;border:0;border-radius:12px;background:var(--button);color:var(--fg);font:600 17px Inter,system-ui,sans-serif;cursor:pointer}button:focus-visible{outline:3px solid currentColor;outline-offset:3px}</style></head><body>' +
+        '#message{margin-top:8px}#message:empty{display:none}#identity-panel{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px}#identity-panel[hidden]{display:none}#identity-panel button{width:100%;margin-top:8px}details{margin-top:8px}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-size:16px}summary::before{content:"›";font-size:22px;margin-right:8px}details[open]>summary::before{transform:rotate(90deg)}footer{margin-top:12px}nav{display:flex;gap:12px;margin-top:14px;position:sticky;bottom:0;background:var(--bg);padding-top:8px}button{flex:1;min-height:48px;padding:10px;border:0;border-radius:12px;background:var(--button);color:var(--fg);font:600 17px Inter,system-ui,sans-serif;cursor:pointer}button:focus-visible{outline:3px solid currentColor;outline-offset:3px}</style></head><body>' +
         '<section class="card" id="card" aria-labelledby="heading"><h1 id="heading">Flow calibration</h1><p class="muted">Flow multiplier on your machine</p><p class="muted" id="profile-title"></p>' +
         '<div class="value" id="value">—</div><p class="muted" id="target-machine">No current DE1 detected</p><p class="muted" id="read-time">Checking your machine…</p><p id="mode" role="status" aria-live="polite"></p>' +
         '<form id="override-form"><label for="manual-value">Manual value (0.350–2.000)</label><div class="controls"><button type="button" id="use-auto">Auto</button><input id="manual-value" type="text" inputmode="decimal" autocomplete="off" maxlength="8" aria-label="Manual value, 0.350 to 2.000"><button type="submit" id="set-manual">Use manual</button></div></form>' +
         '<p class="muted" id="control-help">Auto starts from the value your machine shows now, then uses new shots.</p><p class="muted" id="action-message" role="status" aria-live="polite"></p>' +
+        '<section id="identity-panel" hidden aria-labelledby="identity-heading"><h2 id="identity-heading">Optional: an old title-keyed value</h2><p id="identity-summary"></p><p id="identity-values"></p><button type="button" id="identity-manual">Keep the saved value in Manual</button><button type="button" id="identity-auto">Use Automatic for this profile version</button><p class="muted">This only saves your choice for this exact profile content on this machine. No calibration command is sent.</p></section>' +
         '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> <span id="recovery-confirm-text">I checked this machine and value, and the previous change has finished.</span></label><button type="button" id="recover" disabled>Keep current value</button></section>' +
-        '<details id="fit-details"><summary>More details</summary><dl><div><dt>Verification checks</dt><dd id="verification">—</dd></div><div><dt>Last suggested value</dt><dd id="target">—</dd></div><div><dt>Last value set</dt><dd id="applied">—</dd></div><div><dt>Shot data used</dt><dd id="coverage">—</dd></div><div><dt>Shot</dt><dd id="shot">—</dd></div><div><dt>Data notes</dt><dd id="warnings">—</dd></div><div><dt>Last update</dt><dd id="result">—</dd></div><div><dt>Support code</dt><dd id="support-code">—</dd></div></dl>' +
-        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. The plugin uses the DE1 that is connected when it reads the machine; there is no serial number to enter. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. Manual values follow profile names, even after recipe edits. Profiles with the same name share a value; renamed profiles need a new choice.</footer></details>' +
+        '<details id="fit-details"><summary>More details</summary><dl><div><dt>Profile identity</dt><dd id="identity">—</dd></div><div><dt>Manual owner</dt><dd id="owner">—</dd></div><div><dt>Verification checks</dt><dd id="verification">—</dd></div><div><dt>Last suggested value</dt><dd id="target">—</dd></div><div><dt>Last value set</dt><dd id="applied">—</dd></div><div><dt>Shot data used</dt><dd id="coverage">—</dd></div><div><dt>Shot</dt><dd id="shot">—</dd></div><div><dt>Data notes</dt><dd id="warnings">—</dd></div><div><dt>Last update</dt><dd id="result">—</dd></div><div><dt>Support code</dt><dd id="support-code">—</dd></div></dl>' +
+        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. The plugin uses the DE1 that is connected when it reads the machine; there is no serial number to enter. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. A saved Manual value follows the exact profile content on this DE1: renaming keeps it, editing the recipe runs the new content version as Automatic until you choose otherwise, and profiles with the same name but different content never share it.</footer></details>' +
         '<p class="muted" id="message"></p>' +
         '<nav><button type="button" id="refresh">Check again</button><button type="button" id="close">Close</button></nav></section>' +
         '<script>(' + pageClient.toString() + ')(' + scriptJson(model()) + ',' + scriptJson(returnTo) + ');</script></body></html>' };
@@ -283,6 +291,9 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       document.getElementById('manual-value').disabled = !allowed;
       document.getElementById('set-manual').disabled = !allowed || busy;
       document.getElementById('use-auto').disabled = !allowed || busy;
+      var identity = latest && latest.identity;
+      document.getElementById('identity-manual').disabled = !identity || !identity.available || typeof identity.value !== 'number' || changing || busy || mustRefresh;
+      document.getElementById('identity-auto').disabled = !identity || !identity.available || changing || busy || mustRefresh;
       document.getElementById('recover').disabled = changing || busy || mustRefresh || !recoveryConsent || !latest || !latest.recovery || !latest.recovery.available;
     }
     function paint(m) {
@@ -293,6 +304,23 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
       }
       latest = m;
+      var identity = m.identity || null;
+      document.getElementById('identity-panel').hidden = !identity || !identity.available;
+      if (identity && identity.available) {
+        text('identity-summary', (identity.serial || 'This DE1') + ' · profile ' + (identity.profileHash || identity.hash || 'unknown') +
+          (identity.title ? ' · ' + identity.title : '') + ' — an old title-keyed value is stored but is not linked to this profile version.');
+        text('identity-values', 'The old title-keyed Manual value ' + multiplier(identity.value) + ' under ' + identity.source +
+          ' is inactive on this DE1. This exact profile content is Automatic; you can optionally keep that value in Manual for it. Nothing is applied or sent by this choice.');
+        text('identity-manual', 'Keep ' + multiplier(identity.value) + ' in Manual for this version');
+        text('identity-auto', 'Keep this profile version Automatic');
+      }
+      text('identity', m.profileHash ? m.profileHash + ' · ' + (m.identity ? 'needs a choice' : 'exact content version') : 'Host profile hash unavailable');
+      text('owner', m.owner ? (m.owner.title || '—') + ' · ' + (m.owner.hash || '—') + ' · ' + (m.owner.machine || '—') +
+        (m.owner.remembered ? ' · remembered' : '') + (m.owner.unresolved ? ' · inactive until chosen' : '')
+        : m.legacy && (m.legacy.active !== null || m.legacy.remembered !== null)
+          ? 'Legacy title value ' + multiplier(m.legacy.active !== null ? m.legacy.active : m.legacy.remembered) +
+            ' under ' + m.legacy.source + ' is inactive; choose Manual to save it for this profile version'
+          : 'No saved Manual value for this profile content version');
       document.getElementById('recovery-panel').hidden = !next;
       document.getElementById('recovery-confirm').disabled = !next || !next.available || changing;
       text('recovery-summary', next ? (next.model || '') + (next.serial ? ' · ' + next.serial : '') +
@@ -377,6 +405,32 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       }
       await refresh();
     }
+    async function resolveIdentity(action) {
+      if (stopped || changing || busy || mustRefresh || !latest || !latest.identity || !latest.identity.available) return;
+      var identity = latest.identity, value = identity.value;
+      if (typeof identity.source !== 'string' || typeof value !== 'number') return;
+      changing = true; buttons(); text('action-message', 'Saving your choice…'); size();
+      var command = new AbortController(), timeout = setTimeout(function () { command.abort(); }, 30000);
+      try {
+        var url = new URL(window.location.href); url.pathname = url.pathname.replace(/\/ui\/?$/, '/mode'); url.search = '';
+        var body = { binding: true, mode: action === 'bind_manual' ? 'manual' : 'auto', source: identity.source,
+          context: identity.context, profileKey: identity.profileKey, profileHash: identity.profileHash };
+        if (action === 'bind_manual') body.value = value;
+        var response = await fetch(url.href, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: command.signal,
+          body: JSON.stringify(body) });
+        var result = await response.json();
+        if (!response.ok || result.saved !== true || result.resolved !== true || result.calibrationCommandSent !== false) throw new Error('identity_not_confirmed');
+        if (!stopped) {
+          changing = false;
+          text('action-message', result.mode === 'manual'
+            ? 'Kept ' + multiplier(result.value) + ' in Manual for ' + result.profile + '. No calibration change was sent.'
+            : 'Automatic selected for ' + result.profile + '. No calibration change was sent.');
+          await refresh();
+        }
+      } catch (error) {
+        if (!stopped) { mustRefresh = true; text('action-message', 'Your choice was not confirmed. If calibration is paused, restart Decaid so the plugin re-reads the saved state; no calibration command was sent.'); }
+      } finally { clearTimeout(timeout); changing = false; if (!stopped) { buttons(); size(); } }
+    }
     async function changeMode(mode) {
       if (stopped || changing || busy || mustRefresh || !latest || !latest.canSetMode) return;
       var value, raw = document.getElementById('manual-value').value.trim();
@@ -449,6 +503,8 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       buttons();
     });
     document.getElementById('recover').addEventListener('click', recoverCurrent);
+    document.getElementById('identity-manual').addEventListener('click', function () { return resolveIdentity('bind_manual'); });
+    document.getElementById('identity-auto').addEventListener('click', function () { return resolveIdentity('bind_auto'); });
     document.getElementById('refresh').addEventListener('click', checkAgain);
     document.getElementById('close').addEventListener('click', function () {
       cleanup();
