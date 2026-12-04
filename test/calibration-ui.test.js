@@ -7,20 +7,27 @@ const { pathToFileURL } = require('node:url');
 const { buildPlugin } = require('../tools/build-plugin');
 
 function harness() {
-  const calls = [], pushes = [];
+  const calls = [], pushes = [], reports = [];
   const state = { enabled: true, ready: true, stopped: false, held: null, pending: null, unresolvedIntent: null,
-    expectedSerial: 'target', canSetMode: true, context: 'epoch-1', profile: { key: 'filter3', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null }, machines: { 's:target': { expected: .881 } }, decisions: [
+    target: { model: 'DE1Pro', serial: 'target' }, canSetMode: true, context: 'epoch-1', identity: null, profile: { key: 'filter3', hash: 'profile:0123456789abcdef0123', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null, owner: null, legacy: null }, machines: { 's:target': { expected: .881 } }, decisions: [
       { reason: 'new_target', shotId: 'last-shot', historicalMultiplier: .956,
         fit: { fitted: true, multiplier: .881344, coverageSeconds: 4.5, warnings: [] } },
       { reason: 'applied_verified', previous: .956, applied: .881, at: '2026-11-26T12:00:00Z' },
     ] };
-  const h = { current: .881, info: { model: 'DE1Pro', serialNumber: 'target' }, state, calls, pushes, pin: 'target', fail: false, hook: null };
+  const h = { current: .881, info: { model: 'DE1Pro', serialNumber: 'target' }, device: { state: 'connected', available: true }, devices: null,
+    state, calls, pushes, reports, fail: false, hook: null, onReport: null };
   const factory = vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/ui.js'), 'utf8') + '\ncreateFlowCalibrationUI');
   h.ui = factory({ emit(name, data) { pushes.push({ name, data: JSON.parse(JSON.stringify(data)) }); } }, async route => {
     calls.push(route); if (h.hook) await h.hook(route);
     if (h.fail) throw new Error('offline');
-    return route === '/machine/info' ? structuredClone(h.info) : { flowMultiplier: h.current };
-  }, () => state, () => h.pin, ['DE1Pro']);
+    if (route === '/machine/info') return structuredClone(h.info);
+    if (route === '/devices') return structuredClone(h.devices || [{ name: 'DE1 machine', id: 'usb-' + h.info.serialNumber, type: 'machine',
+      state: h.device.state, available: h.device.available }]);
+    return { flowMultiplier: h.current };
+  }, () => state, ['DE1Pro', 'DE1Plus'], async observation => {
+    reports.push(JSON.parse(JSON.stringify(observation)));
+    if (h.onReport) await h.onReport(observation);
+  });
   h.skin = () => JSON.parse(h.ui.handle({ endpoint: 'skin' }).body);
   h.model = async () => JSON.parse((await h.ui.handle({ endpoint: 'view' })).body);
   h.page = query => h.ui.handle({ endpoint: 'ui', query: query || {}, headers: {} });
@@ -41,10 +48,11 @@ test('Brew line shows last-read machine value, never fitted target; skin/page do
   assert.ok(h.pushes.every(p => p.name === 'changed' && p.data.what === 'skin'));
 });
 
-test('fresh card reading uses only info/calibration/info, preserves controller state and exposes target separately', async () => {
+test('fresh card reading brackets info/devices/calibration/info with a closing inventory, preserves controller state and exposes target separately', async () => {
   const h = harness(), before = JSON.stringify(h.state);
   h.current = .95; const m = await h.model();
-  assert.deepEqual(h.calls, ['/machine/info', '/machine/calibration', '/machine/info']);
+  assert.deepEqual(h.calls, ['/machine/info', '/devices', '/machine/calibration', '/machine/info', '/devices'],
+    'the panel closes its own inventory bracket before claiming a current machine');
   assert.equal(m.value, .95); assert.equal(m.lastTarget, .881344);
   assert.equal(m.outsideUpdater, true);
   assert.equal(JSON.stringify(h.state), before);
@@ -115,11 +123,13 @@ function browser(h = harness()) {
     Object.defineProperty(elements[match[1]], 'innerHTML', { set() { throw new Error('Never inject remote HTML'); } });
   }
   const messages = [], events = {}, documentEvents = {}, timers = [];
-  const b = { reads: 0, offline: false, cleared: false, failCommand: false, commands: [], recoveries: [],
+  const b = { reads: 0, offline: false, cleared: false, failCommand: false, commands: [], recoveries: [], identities: [],
     model: { value: .75, mode: 'Auto', readAt: '2026-11-26T12:00:00Z',
       lastTarget: .76, lastApplied: .75, coverage: 4.5, shotId: '<img onerror=bad()>', warnings: ['timing_sensitive'],
       warningText: ['Flow timing may affect the estimate.'], resultText: 'The new value was checked on the machine.', supportCode: 'applied_verified',
-      profile: { key: 'filter3', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null }, context: 'epoch-1', canSetMode: true } };
+      target: { model: 'DE1Pro', serial: 'target' }, targetText: 'Detected DE1: DE1Pro · target',
+      profileHash: 'profile:0123456789abcdef0123', identity: null, owner: null,
+      profile: { key: 'filter3', hash: 'profile:0123456789abcdef0123', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null }, context: 'epoch-1', canSetMode: true } };
   const document = { hidden: false, getElementById: id => elements[id],
     addEventListener(type, fn) { documentEvents[type] = fn; }, removeEventListener(type) { delete documentEvents[type]; } };
   const window = { parent: { postMessage: m => messages.push(m) }, location: { href: 'http://tablet:8080/api/v1/plugins/test/ui?embed=1' },
@@ -141,7 +151,16 @@ function browser(h = harness()) {
       }
       if (route.endsWith('/mode')) {
         assert.equal(init.method, 'POST'); assert.equal(init.headers['Content-Type'], 'application/json');
-        const command = JSON.parse(init.body); b.commands.push(command);
+        const command = JSON.parse(init.body);
+        if (command.binding === true) {
+          b.identities.push(command);
+          b.model.identity = null; b.model.profile.mode = command.mode;
+          b.model.profile.manualValue = command.mode === 'manual' ? command.value : null;
+          return { ok: true, json: async () => ({ saved: true, resolved: true, profile: b.model.profile.title,
+            profileHash: command.profileHash, mode: command.mode, value: command.value === undefined ? null : command.value,
+            calibrationCommandSent: false }) };
+        }
+        b.commands.push(command);
         if (b.failCommand) throw new Error('Request not confirmed. Refresh before retrying.');
         if (b.commandStatus) return { ok: false, status: b.commandStatus, json: async () => ({ error: 'raw_backend_error_identifier' }) };
         b.model.profile = { ...b.model.profile, mode: command.mode, manualValue: command.mode === 'manual' ? command.value : null };
@@ -238,7 +257,7 @@ test('pause messages explain the action without showing internal codes as the ma
   const h = harness();
   for (const [reason, message] of [
     ['external_change_detected', /changed outside this plugin/],
-    ['wrong_machine', /Connect the DE1 selected/],
+    ['wrong_machine', /Reconnect the DE1 that holds the paused change/],
     ['storage_ack_timeout', /saved settings/],
     ['write_verification_failed', /Do not retry yet/],
     ['read_failed:/machine/info', /Check its connection/],
@@ -250,16 +269,21 @@ test('pause messages explain the action without showing internal codes as the ma
     assert.ok(!m.mode.includes(reason));
   }
   h.state.held = null; h.state.enabled = false;
-  assert.match((await h.model()).controlsHelp, /Enable calibration changes/);
+  assert.match((await h.model()).controlsHelp, /Enable flow calibration/);
 });
 
-test('unconfigured and wrong targets point to the right setting or machine', async () => {
-  const missing = harness(); missing.pin = '';
-  const first = await missing.model();
-  assert.match(first.notice, /DE1 serial number/); assert.match(first.controlsHelp, /DE1 serial number/);
+test('an unknown current machine is actionable without asking for a serial number', async () => {
+  const unknown = harness(); unknown.info = {}; unknown.state.target = null;
+  const first = await unknown.model();
+  assert.equal(first.target, null);
+  assert.match(first.targetText, /No current DE1 detected/);
+  assert.match(first.notice, /No current DE1 could be verified/);
+  assert.match(first.controlsHelp, /No current DE1 detected/);
   assert.equal(first.canSetMode, false);
-  const wrong = harness(); wrong.info.serialNumber = 'other';
-  assert.match((await wrong.model()).notice, /Connect the DE1 selected in the plugin settings/);
+  const unsupported = harness(); unsupported.info.model = 'Bengle'; unsupported.state.target = null;
+  assert.match((await unsupported.model()).notice, /not supported/);
+  const html = harness().page().body;
+  assert.ok(!/serial number in the plugin settings/i.test(html), 'no stale serial-entry instruction');
 });
 
 test('shot diagnostics get plain-language explanations while raw identifiers remain available for support', async () => {
@@ -270,8 +294,8 @@ test('shot diagnostics get plain-language explanations while raw identifiers rem
   assert.deepEqual(m.warningText, ['Not enough data to compare flow timing.', 'Flow timing may affect the estimate.', 'The flow measurements do not match closely.', 'Pressure changes may affect the estimate.']);
   assert.deepEqual(m.warnings, h.state.decisions[0].fit.warnings);
   const html = h.page().body, settings = buildPlugin().manifest.settings;
-  assert.equal(settings.Enabled.label, 'Enable calibration changes');
-  assert.equal(settings.ExpectedSerial.label, 'DE1 serial number');
+  assert.equal(settings.Enabled.label, 'Enable flow calibration');
+  assert.equal(settings.ExpectedSerial, undefined, 'the typed serial setting is removed');
   for (const text of ['Flow multiplier on your machine', 'Manual value', 'Use manual', 'Check again', 'More details', 'Support code']) assert.ok(html.includes(text));
   for (const jargon of ['Machine estimation multiplier', 'supervised writes', 'queued-write protection', 'Fit &amp; trial details']) assert.ok(!html.includes(jargon));
 });
@@ -421,4 +445,324 @@ test('a paused calibration explicitly says that shots are being skipped', async 
   assert.equal(m.supportCode, 'write_verification_failed', 'the pause stays the headline while the skipped shot is logged');
   const html = h.page().body;
   assert.match(html, /Shots are not being evaluated while calibration is paused/);
+});
+
+test('the panel shows the detected DE1 read-only and offers no discovery consent', async () => {
+  const h = harness(); h.ui.observe(h.info, .881);
+  const m = await h.model();
+  assert.deepEqual(m.target, { model: 'DE1Pro', serial: 'target' });
+  assert.match(m.targetText, /Detected DE1: DE1Pro · target/);
+  const html = h.page().body;
+  assert.match(html, /Detected DE1/);
+  assert.match(html, /id="target-machine"/);
+  assert.equal((html.match(/type="checkbox"/g) || []).length, 1,
+    'only the uncertain-write recovery keeps a confirmation checkbox');
+  assert.ok(!/Calibrate this DE1|Confirm this machine|Not now|Enable calibration changes/.test(html),
+    'no machine-selection consent and no retired setting name');
+});
+
+test('an observed switch invalidates the cached reading until the controller follows the machine', async () => {
+  const h = harness(); h.ui.observe(h.info, .881);
+  assert.equal((await h.model()).value, .881);
+  h.info = { model: 'DE1Pro', serialNumber: 'other' }; h.current = 1.4;
+  const during = await h.model();
+  assert.equal(during.value, null, 'the previous machine reading is never presented as the new machine value');
+  assert.equal(during.error, 'machine_changed');
+  assert.match(during.notice, /different DE1/);
+  assert.equal(during.canSetMode, false);
+  assert.deepEqual(during.target, { model: 'DE1Pro', serial: 'other' });
+  h.state.target = { model: 'DE1Pro', serial: 'other' };
+  const after = await h.model();
+  assert.equal(after.value, 1.4); assert.equal(after.error, null);
+});
+
+test('a draft is discarded when the card observes a different DE1', async () => {
+  const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
+  assert.match(e['target-machine'].textContent, /Detected DE1: DE1Pro · target/);
+  e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+  b.model.target = { model: 'DE1Pro', serial: 'other' };
+  b.model.targetText = 'Detected DE1: DE1Pro · other'; b.model.context = 'switched';
+  await b.timers[0]();
+  assert.match(e['action-message'].textContent, /out of date/);
+  assert.equal(e['set-manual'].disabled, true);
+  assert.match(e['target-machine'].textContent, /Detected DE1: DE1Pro · other/);
+  await e['override-form'].listeners.submit({ preventDefault() {} });
+  assert.equal(b.commands.length, 0);
+});
+
+// The host's machine/info is cached/effective, so the panel may not treat a cached identity and value as the
+// current machine without the inventory evidence the controller also requires. Its read is read-only
+// correlation: it tells the controller what it saw, never binding or authorizing anything itself.
+test('a cached machine/info without a connected inventory entry is never shown as the current machine', async () => {
+  const h = harness(), before = JSON.stringify(h.state); h.ui.observe(h.info, .881);
+  h.device = { state: 'disconnected', available: false };
+  const m = await h.model();
+  assert.equal(m.value, null, 'a cached value is not a current reading without inventory evidence');
+  assert.equal(m.error, 'no_current_machine');
+  assert.equal(m.target, null);
+  assert.equal(m.targetText, 'No current DE1 detected');
+  assert.match(m.controlsHelp, /Last detected DE1: DE1Pro · target/, 'the last seen machine is labelled as such, never as current');
+  assert.equal(m.canSetMode, false);
+  assert.deepEqual(h.reports.at(-1), { error: 'no_current_machine' });
+  assert.equal(h.skin().surfaces[0].text, 'Cal —');
+  assert.equal(JSON.stringify(h.state), before, 'the panel never writes controller state');
+});
+
+test('an uncertain, ambiguous or unreadable inventory is not current either', async () => {
+  const h = harness(); h.ui.observe(h.info, .881);
+  h.device = { state: 'connecting', available: true };
+  assert.equal((await h.model()).error, 'machine_connection_uncertain');
+  assert.deepEqual(h.reports.at(-1), { error: 'machine_connection_uncertain' });
+  h.hook = null;
+  h.devices = [{ name: 'DE1 machine', id: 'usb-a', type: 'machine', state: 'connected', available: true },
+    { name: 'DE1 machine', id: 'usb-b', type: 'machine', state: 'connected', available: true }];
+  const ambiguous = await h.model();
+  assert.equal(ambiguous.error, 'ambiguous_current_machine');
+  assert.equal(ambiguous.target, null);
+  assert.match(ambiguous.notice, /More than one DE1 is connected/);
+  h.devices = null; h.device = { state: 'connected', available: true };
+  assert.equal((await h.model()).error, null, 'a single connected machine is current again');
+});
+
+test('a replaced DE1 is reported to the controller instead of being shown as verified current', async () => {
+  const h = harness(), before = JSON.stringify(h.state); h.ui.observe(h.info, .881);
+  h.info = { model: 'DE1Pro', serialNumber: 'other' }; h.current = 1.4;
+  const m = await h.model();
+  assert.equal(m.value, null, 'the old machine value is withheld until the controller follows the switch');
+  assert.equal(m.error, 'machine_changed');
+  assert.deepEqual(h.reports.at(-1), { machine: { model: 'DE1Pro', serial: 'other' } });
+  assert.equal(JSON.stringify(h.state), before, 'reporting an identity never binds it here');
+  // The same serial reporting another supported model is a different target identity too.
+  h.info = { model: 'DE1Plus', serialNumber: 'target' };
+  const model = await h.model();
+  assert.equal(model.value, null);
+  assert.equal(model.error, 'machine_changed');
+  assert.deepEqual(h.reports.at(-1), { machine: { model: 'DE1Plus', serial: 'target' } });
+});
+
+test('a panel report that matches the bound controller target is still only a read-only correlation', async () => {
+  const h = harness(); h.ui.observe(h.info, .881);
+  const m = await h.model();
+  assert.deepEqual(h.reports.at(-1), { machine: { model: 'DE1Pro', serial: 'target' } });
+  assert.equal(m.value, .881); assert.equal(m.error, null);
+});
+
+test('an A → B → A machine change still invalidates a draft bound to the original context', async () => {
+  const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
+  e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+  b.model.target = { model: 'DE1Pro', serial: 'other' }; b.model.targetText = 'Detected DE1: DE1Pro · other'; b.model.context = 'ctx-b';
+  await b.timers[0]();
+  b.model.target = { model: 'DE1Pro', serial: 'target' }; b.model.targetText = 'Detected DE1: DE1Pro · target'; b.model.context = 'ctx-a2';
+  await b.timers[0]();
+  assert.match(e['action-message'].textContent, /out of date/);
+  assert.equal(e['set-manual'].disabled, true, 'the original machine is back, but the draft belongs to a dead context');
+  await e['override-form'].listeners.submit({ preventDefault() {} });
+  assert.equal(b.commands.length, 0);
+  await e.refresh.listeners.click();
+  assert.equal(e['manual-value'].value, '0.750', 'Check again clears the dead draft instead of reviving it');
+});
+
+// The controller may reject the panel's own observation during its cooldown, so an A → B → A reading can come back
+// with the original profile and context still current. The draft belongs to the machine it was typed against, so the
+// observed identity is part of its binding: returning to A must not revive it, and only Check again discards it.
+test('a panel-observed A → B → A switch with an unchanged context never revives a draft', async () => {
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const switches = [
+    ['a different serial', { target: { model: 'DE1Pro', serial: 'other' }, targetText: 'Detected DE1: DE1Pro · other' }],
+    ['a different model on the same serial', { target: { model: 'DE1Plus', serial: 'target' }, targetText: 'Detected DE1: DE1Plus · target' }],
+    ['no detected identity', { target: null, targetText: 'No current DE1 detected' }],
+  ];
+  for (const [label, seen] of switches) {
+    const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
+    const home = { target: b.model.target, targetText: b.model.targetText };
+    e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+    assert.equal(b.model.context, 'epoch-1', label + ': setup uses the bound controller context');
+    // The controller declined this observation during its cooldown: context, profile and mode stay A's.
+    Object.assign(b.model, seen, { value: null, error: 'machine_changed', canSetMode: false });
+    await b.timers[0]();
+    assert.equal(e['set-manual'].disabled, true, label + ': controls wait while the panel reads another machine');
+    Object.assign(b.model, home, { value: .75, error: null, canSetMode: true });
+    await b.timers[0]();
+    assert.equal(b.model.context, 'epoch-1', label + ': the controller never followed the switch');
+    await e['override-form'].listeners.submit({ preventDefault() {} });
+    e['use-auto'].listeners.click(); await settle();
+    assert.deepEqual(b.commands, [], label + ': no save is sent from the stale draft');
+    assert.equal(e['set-manual'].disabled, true, label + ': the draft stays blocked after returning to A');
+    assert.equal(e['use-auto'].disabled, true, label + ': Auto stays blocked after returning to A');
+    assert.match(e['action-message'].textContent, /out of date/, label + ': the page says it is out of date');
+    await e.refresh.listeners.click();
+    assert.equal(e['manual-value'].value, '0.750', label + ': Check again discards the draft');
+    assert.equal(e['set-manual'].disabled, false, label + ': Check again restores the controls');
+  }
+});
+
+// The controller's routine observation fails on /devices too, and it clears its own target there. A panel that keeps
+// its cached identity and value would then keep presenting the last machine as the detected one.
+test('a controller inventory read failure invalidates a reading the panel had shown as current', () => {
+  const h = harness(); h.ui.observe(h.info, .881);
+  assert.equal(h.ui.model().targetText, 'Detected DE1: DE1Pro · target');
+  assert.equal(h.ui.model().value, .881);
+  h.ui.changed('read_failed:/devices');
+  const m = h.ui.model();
+  assert.equal(m.value, null, 'an unread inventory makes the cached value not current');
+  assert.equal(m.error, 'read_failed:/devices');
+  assert.equal(m.target, null);
+  assert.equal(m.targetText, 'No current DE1 detected');
+  assert.match(m.controlsHelp, /Last detected DE1: DE1Pro · target/, 'the last machine is labelled as last seen');
+  assert.equal(m.canSetMode, false);
+  assert.equal(h.skin().surfaces[0].text, 'Cal —');
+  h.ui.observe(h.info, .881); h.ui.changed('new_target');
+  assert.equal(h.ui.model().value, .881, 'a decision that is not a failed read keeps the current reading');
+});
+
+// The panel's own read must close its inventory bracket: a machine that disconnects, becomes ambiguous or is served by a
+// replaced transport under the read is never presented or reported as the current one.
+test('the panel rejects a machine that changed while its own inventory bracket was open', async () => {
+  const cases = [
+    ['a mid-read disconnection', 'no_current_machine', h => { h.device = { state: 'disconnected', available: false }; }],
+    ['a mid-read ambiguity', 'ambiguous_current_machine', h => { h.devices = [
+      { name: 'DE1 machine', id: 'usb-target', type: 'machine', state: 'connected', available: true },
+      { name: 'DE1 machine', id: 'usb-other', type: 'machine', state: 'connected', available: true }]; }],
+    ['a mid-read transport replacement', 'machine_changed', h => { h.devices = [
+      { name: 'DE1 machine', id: 'usb-replaced', type: 'machine', state: 'connected', available: true }]; }],
+  ];
+  for (const [label, reason, change] of cases) {
+    const h = harness(); h.ui.observe(h.info, .881);
+    let reads = 0;
+    h.hook = route => { if (route === '/devices' && ++reads === 2) change(h); };
+    const m = await h.model();
+    assert.equal(reads, 2, label + ': the panel closes its bracket');
+    assert.equal(m.value, null, label + ': a reading whose inventory moved is not current');
+    assert.equal(m.error, reason, label);
+    assert.equal(m.target, null, label);
+    assert.deepEqual(h.reports.at(-1), { error: reason }, label + ': the failure is reported, never a current machine');
+    assert.equal(h.skin().surfaces[0].text, 'Cal —', label);
+  }
+});
+
+// A browser whose refresh fails cannot know the machine it last showed is still connected, so it must stop calling it
+// the detected DE1 and must not save anything from the now-invalid model.
+test('a failed browser refresh clears the current target claim and keeps a draft from being saved', async () => {
+  const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
+  assert.match(e['target-machine'].textContent, /Detected DE1: DE1Pro · target/);
+  b.model.lastDetected = { model: 'DE1Pro', serial: 'target' };
+  e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+  b.offline = true; await e.refresh.listeners.click();
+  assert.equal(e.value.textContent, '—');
+  assert.match(e['target-machine'].textContent, /Last detected DE1: DE1Pro · target is not verified now/);
+  assert.ok(!/Detected DE1:/.test(e['target-machine'].textContent), 'the last machine is never presented as detected');
+  for (const id of ['manual-value', 'set-manual', 'use-auto']) assert.equal(e[id].disabled, true, id + ' needs Check again');
+  await e['override-form'].listeners.submit({ preventDefault() {} });
+  assert.equal(b.commands.length, 0, 'a draft from the invalidated model is never saved');
+  b.offline = false; await e.refresh.listeners.click();
+  assert.match(e['target-machine'].textContent, /Detected DE1: DE1Pro · target/);
+  assert.equal(e['set-manual'].disabled, false);
+  // A page that never had a current machine has nothing to label as last seen.
+  const unknown = browser(); unknown.model.target = null; unknown.model.targetText = 'No current DE1 detected';
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(unknown.elements['target-machine'].textContent, 'No current DE1 detected');
+  unknown.offline = true; await unknown.elements.refresh.listeners.click();
+  assert.equal(unknown.elements['target-machine'].textContent, 'No current DE1 detected', 'without a last-seen machine the card is explicitly unknown');
+});
+
+test('the model exposes the exact profile hash, its owner and the identity state', async () => {
+  const h = harness();
+  h.state.profile.hash = 'profile:0123456789abcdef0123';
+  h.state.profile.owner = { hash: 'profile:0123456789abcdef0123', title: 'Filter 3', value: 2, machine: 'target', remembered: false };
+  const model = await h.model();
+  assert.equal(model.profileHash, 'profile:0123456789abcdef0123');
+  assert.deepEqual(model.owner, h.state.profile.owner);
+  assert.equal(model.identity, null);
+  const html = h.page().body;
+  assert.match(html, /Profile identity/); assert.match(html, /Manual owner/);
+  assert.match(html, /id="identity-panel"[^>]*hidden/);
+});
+
+test('an optional legacy rebinding is storage-only, names its source and sends no command', async () => {
+  const h = harness();
+  h.state.identity = { reason: 'legacy_manual_rebinding_available', available: true, optional: true,
+    hash: 'profile:0123456789abcdef0123', profileHash: 'profile:0123456789abcdef0123', profileKey: 'filter3',
+    context: 'review-1', title: 'Filter 3', source: 't:Filter 3', serial: 'target', value: 2 };
+  const b = browser(h), e = b.elements;
+  b.model.identity = h.state.identity;
+  await new Promise(resolve => setImmediate(resolve));
+  await b.timers[0]();
+  assert.equal(e['identity-panel'].hidden, false);
+  assert.match(e['identity-summary'].textContent, /profile:0123456789abcdef0123/);
+  assert.match(e['identity-summary'].textContent, /target/);
+  assert.match(e['identity-values'].textContent, /old title-keyed Manual value ×2\.000 under t:Filter 3/);
+  assert.equal(e['identity-manual'].textContent, 'Keep ×2.000 in Manual for this version');
+  assert.equal(e['identity-manual'].disabled, false);
+  await e['identity-manual'].listeners.click();
+  assert.deepEqual(b.identities, [{ binding: true, mode: 'manual', source: 't:Filter 3', context: 'review-1',
+    profileKey: 'filter3', profileHash: 'profile:0123456789abcdef0123', value: 2 }]);
+  assert.equal(b.commands.length, 0, 'a rebinding never sends a calibration command');
+  assert.match(e['action-message'].textContent, /Kept ×2\.000 in Manual for Filter 3\. No calibration change was sent\./);
+  assert.equal(e['identity-panel'].hidden, true);
+});
+
+test('an unreadable profile identity explains what to update and offers no identity action', async () => {
+  const h = harness();
+  h.state.held = 'profile_identity_unavailable'; h.state.canSetMode = false; h.state.profile.hash = null;
+  h.state.identity = { reason: 'profile_identity_unavailable', available: false, hash: null, profileHash: null,
+    profileKey: 'filter3', context: 'review-1', title: 'Filter 3', source: null, serial: 'target', value: null };
+  const model = await h.model();
+  assert.match(model.notice, /does not report a usable profile content hash/);
+  assert.match(model.notice, /Update Decaid/);
+  assert.match(model.controlsHelp, /Update Decaid/);
+  assert.equal(model.profileHash, null);
+  assert.equal(model.compatibility, null, 'an unreadable hash is not name-based compatibility mode');
+  const html = h.page().body;
+  assert.match(html, /id="identity-panel"[^>]*hidden/);
+});
+
+test('name-based compatibility mode is labelled and names its weaker identity', async () => {
+  const h = harness();
+  h.state.profile = { key: 'filter3', hash: null, title: 'Filter 3', mode: 'auto', compatibility: 'name',
+    manualValue: null, rememberedManual: null };
+  h.state.identity = null;
+  const model = await h.model();
+  assert.equal(model.compatibility, 'name');
+  assert.equal(model.profileHash, null);
+  assert.match(model.notice, /Name-based compatibility mode/);
+  assert.match(model.notice, /exact name/);
+  assert.match(model.notice, /two profiles with the same name share that value/);
+  assert.match(model.notice, /a renamed profile starts Automatic while the old name keeps its own value/,
+    'a rename is a new identity in this mode, never a kept value');
+  assert.ok(!/Renaming a profile keeps its Manual value/.test(model.notice), 'the hash-mode rename rule is not shown here');
+  assert.match(model.controlsHelp, /exact name/);
+  assert.equal(model.canSetMode, true, 'compatibility mode still offers the normal controls');
+  const b = browser(h), e = b.elements;
+  b.model.profile = h.state.profile; b.model.compatibility = 'name';
+  b.model.profileHash = null; b.model.notice = model.notice;
+  await new Promise(resolve => setImmediate(resolve));
+  await b.timers[0]();
+  assert.match(e['identity'].textContent, /Name-based compatibility mode/);
+  assert.equal(e['identity-panel'].hidden, true, 'no hash means no legacy rebinding panel');
+});
+
+test('a staged Manual choice is shown as saved but not applied', async () => {
+  const h = harness();
+  h.state.profile = { key: 'filter3', hash: 'profile:0123456789abcdef0123', title: 'Filter 3', mode: 'manual',
+    manualValue: 2, rememberedManual: 2, awaitingApply: true };
+  const model = await h.model();
+  assert.equal(model.mode, 'Manual ×2.000 saved — not applied yet');
+  assert.equal(model.profile.awaitingApply, true);
+});
+
+test('the optional legacy panel never offers an unbound choice and sends the named source only', async () => {
+  const h = harness();
+  h.state.identity = { reason: 'legacy_manual_rebinding_available', available: true, optional: true,
+    hash: 'profile:0123456789abcdef0123', profileHash: 'profile:0123456789abcdef0123', profileKey: 'filter3',
+    context: 'review-1', title: 'Filter 3', source: 't:Filter 3', serial: 'target', value: 2 };
+  const b = browser(h), e = b.elements;
+  b.model.identity = h.state.identity;
+  await new Promise(resolve => setImmediate(resolve));
+  await b.timers[0]();
+  assert.equal(e['identity-panel'].hidden, false);
+  await e['identity-auto'].listeners.click();
+  assert.deepEqual(b.identities, [{ binding: true, mode: 'auto', source: 't:Filter 3', context: 'review-1',
+    profileKey: 'filter3', profileHash: 'profile:0123456789abcdef0123' }]);
+  assert.equal(b.commands.length, 0);
+  assert.match(e['action-message'].textContent, /Automatic selected for Filter 3\. No calibration change was sent\./);
 });

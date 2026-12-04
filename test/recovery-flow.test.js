@@ -1,11 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
+const crypto = require('node:crypto');
 const { buildPlugin } = require('../tools/build-plugin');
 
 // Compiled controller plus the actual generated page client, sharing one simulated host.
 const payload = buildPlugin();
 const serial = 'trial-de1';
+// Test-only stand-in for the host's existing content hash: metadata does not change it, recipe content does.
+function contentOf(p) { const { title, author, notes, ...rest } = p; return rest; }
+const profileHashOf = p => 'profile:' + crypto.createHash('sha256').update(JSON.stringify(contentOf(p))).digest('hex').slice(0, 20);
+function withHostHash(workflow) { const copy = structuredClone(workflow); if (copy.profileHash === undefined) copy.profileHash = profileHashOf(copy.profile); return copy; }
+function retargetShot(s, p) { s.workflow.profile = structuredClone(p); s.workflow.profileHash = profileHashOf(p); return s; }
+const bindingOf = (m, p) => m && m.bindings && m.bindings[profileHashOf(p)] ? m.bindings[profileHashOf(p)].value : undefined;
+const rememberedOf = (m, p) => m && m.remembered && m.remembered[profileHashOf(p)] ? m.remembered[profileHashOf(p)].value : undefined;
 const filter = { title: 'Filter3', version: '1', steps: [{ name: 'pour', flow: 2 }] };
 const dflow = { title: 'D-Flow / Step-down', version: '1', steps: [{ name: 'pour', pressure: 6 }] };
 
@@ -22,7 +30,8 @@ function runtime(saved) {
       if (path === '/api/v1/machine/info' && h.infoUnavailable) return { ok: false, status: 503, json: async () => ({}) };
       let body;
       if (path === '/api/v1/machine/info') body = h.machine;
-      else if (path === '/api/v1/workflow') body = h.workflow;
+      else if (path === '/api/v1/devices') body = [{ name: 'DE1 machine', id: 'usb-' + h.machine.serialNumber, type: 'machine', state: 'connected', available: true }];
+      else if (path === '/api/v1/workflow') body = withHostHash(h.workflow);
       else if (path === '/api/v1/machine/state') body = { state: { state: h.state } };
       else if (path === '/api/v1/machine/calibration') {
         if (init.method === 'POST') { posts.push(JSON.parse(init.body)); h.current = JSON.parse(init.body).flowMultiplier; }
@@ -45,7 +54,7 @@ function runtime(saved) {
     return await h.handle({ endpoint: 'mode', method: 'POST', body: { mode, value, profileKey: s.profile && s.profile.key, context: s.context } });
   };
   h.start = async () => {
-    plugin.onLoad({ Enabled: true, ExpectedSerial: serial });
+    plugin.onLoad({ Enabled: true });
     await plugin.onEvent({ name: 'storageRead', payload: { key: 'calibration-v2', value: stored } });
   };
   return h;
@@ -185,8 +194,8 @@ test('the generated page keeps a Manual profile in Manual and adopts only the re
   assert.equal(h.status().held, null); assert.equal(h.status().profile.mode, 'manual');
   assert.equal(h.status().profile.manualValue, 1); assert.equal(h.posts.length, 0);
   const m = h.stored().machines['s:' + serial];
-  assert.equal(m.overrides['t:Filter3'], 1); assert.equal(m.overrides['t:' + dflow.title], 1);
-  assert.deepEqual(m.programs[Object.keys(m.programs)[0]], { target: 1.35, applied: 1.13 });
+  assert.equal(bindingOf(m, filter), 1); assert.equal(bindingOf(m, dflow), 1);
+  assert.deepEqual(m.programs[h.status().profile.key], { target: 1.35, applied: 1.13 });
   assert.match(e['action-message'].textContent, /Kept ×1\.000 in Manual for Filter3/);
 });
 
@@ -251,8 +260,8 @@ test('the generated page resolves a profile switch during verification with an e
     assert.equal(e['recovery-panel'].hidden, true);
     const saved = h.stored().machines['s:' + serial];
     assert.deepEqual(saved.programs[review.profileKey], { target: 2, applied: 2 });
-    assert.equal(Object.prototype.hasOwnProperty.call(saved.programs, filterKey), false,
-      'ISSUE8_PAGE_CROSS_PROFILE_PROVENANCE: A\'s record is not written for B');
+    assert.deepEqual(saved.programs[filterKey], { target: 1, applied: 1 },
+      'ISSUE8_PAGE_CROSS_PROFILE_PROVENANCE: A keeps its own starting record, not B\'s checked value');
     assert.equal(h.stored().lastRecovery.previousIntent.key, filterKey);
   } finally { h.plugin.onUnload(); }
 });
