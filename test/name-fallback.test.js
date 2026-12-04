@@ -1067,3 +1067,114 @@ test('name-mode Manual excludes a same-name shot whatever hash it carries, and A
     assert.deepEqual(machineRecord(auto.stored()).bindings, {});
   } finally { auto.plugin.onUnload(); }
 });
+
+// A stored hash Manual choice belongs to the hash namespace of a hash-capable host. On a host that genuinely omits the
+// field the exact name is the identity, so an inactive hash binding neither defines host capability nor owns a Manual
+// choice there: an eligible new shot teaches the Automatic profile instead of being excluded by its own historical hash.
+async function hashManualRecord() {
+  const { saved, key } = await seedRecord();
+  const record = saved.machines['s:' + serial];
+  const at = '2026-11-26T12:00:00.000Z';
+  record.bindings = { [HOST_HASH]: { value: 2, title: profile.title, at } };
+  record.remembered = { [HOST_HASH]: { value: 2, title: profile.title, at } };
+  record.overrides = {}; record.manual = {};
+  record.programs[key] = { target: 1.13, applied: 1.13 };
+  return { saved, key };
+}
+
+// A new-shot timestamp beyond anything the fixtures already fenced: eligible evidence, not replay. The shot carries the
+// stored hash; a shot hash is history, never proof that the live workflow reports one.
+function eligible(id, multiplier, second) {
+  const next = shot(id, multiplier, second);
+  next.timestamp = '2099-01-01T00:00:0' + second + '.000001';
+  next.workflow.profileHash = HOST_HASH;
+  return next;
+}
+
+test('name-mode Automatic learns a new shot whose hash only has an inactive hash Manual binding', async () => {
+  const { saved, key } = await hashManualRecord();
+  const before = machineRecord(saved);
+  const h = harness({ saved });
+  h.current = 1.13;
+  try {
+    await h.start();
+    assert.equal(h.status().held, null);
+    assert.equal(h.status().profile.compatibility, 'name');
+    assert.equal(h.status().profile.mode, 'auto', 'a stored hash binding is not a name Manual choice');
+    assert.equal(h.posts.length, 0, 'starting Automatic sends nothing');
+    h.shots.push(eligible('hash-manual-history', 1.45, 1));
+    await h.store('hash-manual-history');
+    assert.equal(h.posts.length, 1, 'SHOT_HASH_IS_NOT_HOST_CAPABILITY: the new shot is eligible evidence');
+    const command = h.posts[0].flowMultiplier;
+    assert.ok(Math.abs(command - 1.45) < 0.01, 'the fitted target comes from the shot');
+    assert.equal(h.current, command);
+    const after = h.stored(), record = machineRecord(after);
+    assert.equal(record.programs[key].applied, command, 'the guarded result is the expected fitted calibration');
+    assert.deepEqual(record.bindings, before.bindings, 'the inactive hash Manual binding is byte-identical afterwards');
+    assert.deepEqual(record.remembered, before.remembered);
+    assert.equal(nameOverride(after), undefined, 'no name Manual promotion');
+    assert.equal(nameRemembered(after), undefined);
+    assert.equal(h.status().profile.mode, 'auto');
+    assert.equal(h.status().held, null);
+    assert.ok(h.status().decisions.some(d => d.reason === 'new_target' && d.shotId === 'hash-manual-history'));
+    assert.ok(!h.status().decisions.some(d => d.reason === 'manual_shot_ignored'), 'the shot is not treated as Manual evidence');
+  } finally { h.plugin.onUnload(); }
+});
+
+// Adjacent control: the same fixture with an active exact-name Manual choice excludes that shot, whatever hash it
+// carries, and neither learns nor writes anything.
+test('an exact-name Manual choice still excludes the same shot whatever hash it carries', async () => {
+  const { saved, key } = await hashManualRecord();
+  const record = saved.machines['s:' + serial];
+  record.overrides = { 't:Trial': 2 }; record.manual = { 't:Trial': 2 };
+  record.programs[key] = { target: 2, applied: 2 };
+  record.expected = 2;
+  const h = harness({ saved });
+  h.current = 2;
+  try {
+    await h.start();
+    assert.equal(h.status().profile.mode, 'manual');
+    const posted = h.posts.length, recordBefore = structuredClone(machineRecord(h.stored()));
+    h.shots.push(eligible('name-manual-history', .7, 2));
+    await h.store('name-manual-history');
+    assert.equal(h.posts.length, posted, 'an exact-name Manual choice is never taught or overwritten');
+    assert.equal(h.current, 2);
+    const recordAfter = machineRecord(h.stored());
+    const same = { ...recordAfter, consumed: recordBefore.consumed, highWater: recordBefore.highWater };
+    assert.deepEqual(same, recordBefore, 'the shot is only fenced: no learning, no Manual change');
+    assert.deepEqual(recordAfter.programs, recordBefore.programs, 'no fitting target is persisted');
+    assert.equal(nameOverride(h.stored()), 2);
+    const ignored = h.status().decisions.find(d => d.reason === 'manual_shot_ignored' && d.shotId === 'name-manual-history');
+    assert.ok(ignored, 'the shot is reported as ignored');
+    // The exclusion outcome is the control; which internal basis reports it is the separate delta above.
+    assert.deepEqual(recordAfter.bindings, recordBefore.bindings, 'the hash namespace is untouched');
+  } finally { h.plugin.onUnload(); }
+});
+
+// Adjacent control in the other direction: on a hash-capable host the same known Manual hash still excludes the shot.
+test('hash mode still excludes a shot whose content version has a Manual binding', async () => {
+  const { saved, key } = await hashManualRecord();
+  saved.machines['s:' + serial].programs[key] = { target: 2, applied: 2 };
+  saved.machines['s:' + serial].expected = 2;
+  const h = harness({ saved });
+  h.current = 2;
+  h.workflow.profileHash = HOST_HASH;
+  try {
+    await h.start();
+    assert.equal(h.status().profile.hash, HOST_HASH);
+    assert.equal(h.status().profile.mode, 'manual', 'the hash binding is the Manual authority on this host');
+    const posted = h.posts.length, recordBefore = structuredClone(machineRecord(h.stored()));
+    h.shots.push(eligible('hash-manual-history', .7, 2));
+    await h.store('hash-manual-history');
+    assert.equal(h.posts.length, posted, 'a known Manual hash is never taught or overwritten');
+    assert.equal(h.current, 2);
+    const recordAfter = machineRecord(h.stored());
+    const same = { ...recordAfter, consumed: recordBefore.consumed, highWater: recordBefore.highWater };
+    assert.deepEqual(same, recordBefore, 'the shot is only fenced: no learning, no Manual change');
+    assert.deepEqual(recordAfter.programs, recordBefore.programs);
+    const ignored = h.status().decisions.find(d => d.reason === 'manual_shot_ignored' && d.shotId === 'hash-manual-history');
+    assert.ok(ignored, 'the shot is reported as ignored');
+    assert.equal(ignored.profileHash, HOST_HASH);
+    assert.equal(ignored.basis, 'known_manual_hash', 'the hash the shot carries owns the Manual choice');
+  } finally { h.plugin.onUnload(); }
+});
