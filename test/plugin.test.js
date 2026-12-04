@@ -4779,15 +4779,17 @@ test('each profile-level target edit is a new host version that runs Automatic a
   assert.equal(h.current, 2); assert.equal(h.posts.length, 1);
 });
 
-test('a missing or malformed host profile hash fails closed with actionable guidance and sends nothing', async () => {
-  for (const bad of ['missing', null, '', 'profile:XYZ', 'PROFILE:0123456789abcdef0123', 'profile:0123', 42, true]) {
-    const h = harness(); if (bad === 'missing') h.noProfileHash = true; else h.workflow.profileHash = bad;
+test('a present but malformed host profile hash fails closed with actionable guidance and sends nothing', async () => {
+  // Field absence is its own case below (and in test/name-fallback.test.js): only a value that is present but unusable
+  // fails closed, because it is not evidence that the host lacks the capability.
+  for (const bad of [null, '', 'profile:XYZ', 'PROFILE:0123456789abcdef0123', 'profile:0123', 42, true]) {
+    const h = harness(); h.workflow.profileHash = bad;
     await h.start();
     assert.equal(h.status().held, 'profile_identity_unavailable', String(bad));
     assert.equal(h.status().ready, false); assert.equal(h.posts.length, 0); assert.equal(h.status().unresolvedIntent, null);
     const model = await h.view();
     assert.equal(model.identity.available, false); assert.equal(model.identity.reason, 'profile_identity_unavailable');
-    assert.match(model.notice, /does not report a profile content hash/);
+    assert.match(model.notice, /does not report a usable profile content hash/);
     assert.match(model.notice, /Update Decaid/);
     assert.equal(h.status().canSetMode, false);
     assert.equal((await h.mode('manual', 2)).status, 409);
@@ -4795,6 +4797,20 @@ test('a missing or malformed host profile hash fails closed with actionable guid
       body: { binding: true, mode: 'auto', context: 'x', profileKey: 'p:x', profileHash: 'profile:00000000000000000000' } })).status, 409);
     assert.equal(h.posts.length, 0); assert.equal(h.writes.length, 0);
   }
+});
+
+test('a host that genuinely omits the field runs name compatibility instead of pausing every write', async () => {
+  const h = harness(); h.noProfileHash = true;
+  await h.start();
+  const s = h.status();
+  assert.equal(s.held, null); assert.equal(s.ready, true);
+  assert.equal(s.profile.hash, null); assert.equal(s.profile.compatibility, 'name');
+  assert.equal(s.profile.mode, 'auto');
+  assert.equal(s.calibrationWritesAllowed, true);
+  assert.equal(h.posts.length, 0); assert.equal(s.unresolvedIntent, null);
+  // Nothing is invented: no synthetic hash and no Manual choice in either namespace.
+  const record = h.stored().machines['s:' + serial];
+  assert.deepEqual(record.bindings, {}); assert.deepEqual(record.remembered, {}); assert.deepEqual(record.overrides, {});
 });
 
 test('a synchronously refused rebinding changes nothing and pauses until a restart re-reads the stored state', async () => {
@@ -5276,37 +5292,48 @@ test('a bound legacy value is stored staged without a command and applied only b
   assert.equal(restart.current, 2);
 });
 
-test('Check again after a host upgrade re-reads identity and resumes Automatic without applying the legacy source', async () => {
-  // Clean state: the upgrade retry resumes normally with zero calibration commands.
+test('a live host upgrade from name compatibility to the host hash resumes Automatic without applying the legacy source', async () => {
+  // Clean state: an old host that omits the field now runs in name-based compatibility mode instead of pausing.
   const clean = harness(); clean.noProfileHash = true; await clean.start();
-  assert.equal(clean.status().held, 'profile_identity_unavailable');
-  assert.equal(clean.status().canRetryRead, true);
+  assert.equal(clean.status().held, null, 'an omitted host field is no longer an identity pause');
+  assert.equal(clean.status().ready, true);
+  assert.equal(clean.status().profile.compatibility, 'name');
+  assert.equal(clean.status().canRetryRead, false, 'there is no identity pause to retry');
   clean.noProfileHash = false;
-  const s = clean.status();
-  const resumed = await clean.recover({ action: 'retry_read', context: s.context, profileKey: s.profile ? s.profile.key : null });
-  assert.equal(resumed.status, 200); assert.equal(JSON.parse(resumed.body).calibrationCommandSent, false);
+  await clean.event('workflowUpdated', clean.workflow);
   assert.equal(clean.status().held, null); assert.equal(clean.status().ready, true);
   assert.equal(clean.status().profile.hash, profileHashOf(profile)); assert.equal(clean.posts.length, 0);
+  assert.equal(clean.status().profile.compatibility, null);
 
-  // Legacy title data: the same retry resumes Automatic, and the old entries stay stored but inactive.
+  // Legacy title data: the upgrade resumes Automatic, and the old entries stay stored but inactive.
   const seed = harness(); await seed.start();
   const legacy = seed.stored(), record = legacy.machines['s:' + serial];
   ['bindings', 'remembered', 'legacyResolved', 'identityResolved'].forEach(name => delete record[name]);
   record.overrides = { 't:Trial': 2 }; record.manual = { 't:Trial': 1.5 };
   seed.plugin.onUnload();
   const upgraded = harness({ saved: legacy }); upgraded.current = 1.13; upgraded.noProfileHash = true; await upgraded.start();
-  assert.equal(upgraded.status().held, 'profile_identity_unavailable');
+  // In compatibility mode the active override is the local Manual choice for this exact name, and it is recalled.
+  assert.equal(upgraded.status().held, null);
+  assert.equal(upgraded.status().profile.mode, 'manual');
+  assert.equal(upgraded.status().profile.manualValue, 2);
+  assert.deepEqual(upgraded.posts, [{ flowMultiplier: 2 }], 'the name choice is applied once on the old host');
+  const posted = upgraded.posts.length;
   upgraded.noProfileHash = false;
-  const before = upgraded.status();
-  const retried = await upgraded.recover({ action: 'retry_read', context: before.context, profileKey: null });
-  assert.equal(retried.status, 200);
-  assert.equal(JSON.parse(retried.body).calibrationCommandSent, false);
+  await upgraded.event('workflowUpdated', upgraded.workflow);
   assert.equal(upgraded.status().held, null, 'legacy title data never blocks Automatic by itself');
-  assert.equal(upgraded.status().profile.mode, 'auto');
-  assert.equal(upgraded.current, 1.13); assert.equal(upgraded.posts.length, 0);
+  assert.equal(upgraded.status().profile.mode, 'auto', 'the host hash does not promote the name choice');
+  assert.equal(upgraded.status().profile.manualValue, null);
+  assert.equal(upgraded.posts.length, posted, 'the upgrade sends no calibration command');
   const saved = upgraded.stored().machines['s:' + serial];
   assert.deepEqual(saved.overrides, { 't:Trial': 2 }); assert.deepEqual(saved.manual, { 't:Trial': 1.5 });
-  assert.equal(saved.bindings[profileHashOf(profile)], undefined, 'a retry never applies a legacy value');
+  assert.equal(saved.bindings[profileHashOf(profile)], undefined, 'a host upgrade never applies or promotes a legacy value');
+  // The optional staged rebinding is the only explicit way to move that named value to this content version.
+  const identity = (await upgraded.view()).identity;
+  assert.equal(identity.reason, 'legacy_manual_rebinding_available'); assert.equal(identity.source, 't:Trial');
+  assert.equal((await upgraded.plugin.__httpRequestHandler({ endpoint: 'mode', method: 'POST', body: { binding: true, mode: 'manual',
+    source: 't:Trial', context: identity.context, profileKey: identity.profileKey, profileHash: identity.profileHash, value: 2 } })).status, 200);
+  assert.equal(upgraded.stored().machines['s:' + serial].bindings[profileHashOf(profile)].staged, true);
+  assert.equal(upgraded.posts.length, posted, 'the rebinding sends no calibration command');
 });
 
 test('a historical shot without a host hash cannot teach or overwrite the profile that is Manual now', async () => {

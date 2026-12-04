@@ -24,7 +24,8 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       unresolved_write_intent: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_outcome_unresolved: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_verification_failed: 'The last change could not be checked on the machine. Do not retry yet; tap Check again to review recovery.',
-      profile_identity_unavailable: 'This Decaid version does not report a profile content hash. Update Decaid to the version that adds the profile identity field, then tap Check again. No calibration change was sent.'
+      profile_identity_unavailable: 'This Decaid version does not report a usable profile content hash for this profile, so calibration is paused. Update Decaid, then tap Check again. No calibration change was sent.',
+      profile_name_unavailable: 'This profile has no usable name for name-based matching, so calibration is paused. Select another profile, then tap Check again. No calibration change was sent.'
     };
     if (typeof messages[reason] === 'string') return messages[reason];
     if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read. Check its connection, then tap Check again to resume.';
@@ -91,6 +92,9 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     var fitted = decisions.find(function (d) { return d.reason === 'new_target' && d.fit && d.fit.fitted; });
     var applied = decisions.find(function (d) { return d.reason === 'applied_verified'; });
     var profile = s.profile || null, manual = profile && profile.mode === 'manual';
+    // A host that predates the additive profile hash is matched by the exact profile name. The weaker identity is
+    // labelled here, in the panel's own words, and never presented as the exact content version.
+    var compatibility = profile && profile.compatibility === 'name' ? 'name' : null;
     var identity = s.identity || null;
     var skipped = s.shotsSkippedWhilePaused || { active: !!s.held, count: 0, lastShotId: null, lastAt: null };
     var remembered = profile && typeof profile.rememberedManual === 'number' ? profile.rememberedManual : null;
@@ -117,24 +121,31 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         ' is not verified now. Check its connection, then tap Check again.'
       : 'No current DE1 detected. Connect a supported DE1, then tap Check again.';
     var help = !s.enabled ? 'Turn on Enable flow calibration in the plugin settings to edit values.'
-      : s.held ? (identity && identity.available === false ? 'Update Decaid so it reports the profile content hash, then tap Check again.' : 'Check the pause message before changing calibration.')
+      : s.held ? (identity && identity.available === false ? 'Update Decaid, then tap Check again.' : 'Check the pause message before changing calibration.')
       : !s.ready || s.stopped ? (detected ? 'Wait until the detected DE1 is connected and calibration is ready.' : unknown)
       : unavailable || !number(value) ? (detected ? 'Check the machine connection, then tap Check again.'
         : !cache.readAt && !cache.error ? 'Checking the machine…' : unknown)
       : !s.canSetMode ? 'Wait for the current change to finish.'
       : 'Auto starts from the value your machine shows now, then uses new shots.' +
+        (compatibility ? ' Name-based compatibility mode matches this profile by its exact name.' : '') +
         (!manual && remembered !== null ? ' Saved Manual ×' + remembered.toFixed(3) + ' is kept for when you choose it.' : '');
     var notice = unavailable ? noticeMessage(unavailable)
       : s.held ? pauseMessage(s.held) + (skipped.count
         ? ' Shots are not being evaluated while calibration is paused; ' + skipped.count + ' shot' + (skipped.count === 1 ? ' has' : 's have') + ' been skipped.'
         : ' Shots are not being evaluated while calibration is paused.')
       : outside ? 'The value on your machine was changed outside this plugin.' : '';
+    if (compatibility && !notice) {
+      notice = 'Name-based compatibility mode: this Decaid version does not report a profile content hash, so the plugin ' +
+        'matches profiles by their exact name on this machine. Editing a profile without renaming it keeps its Manual ' +
+        'value, two profiles with the same name share that value, and a renamed profile starts Automatic while the old ' +
+        'name keeps its own value. Update Decaid to match the exact profile content instead.';
+    }
     return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, controlsHelp: help, notice: notice,
       target: detected ? { model: detected.model, serial: detected.serial } : null,
       lastDetected: lastDetected ? { model: lastDetected.model, serial: lastDetected.serial } : null,
       targetText: detected ? 'Detected DE1: ' + (detected.model ? detected.model + ' · ' : '') + detected.serial : 'No current DE1 detected',
       recovery: s.recovery || null, recoveryText: recoveryMessage(s.recovery), verificationFailure: s.verificationFailure || null,
-      identity: identity, profileHash: profile ? profile.hash || null : null,
+      identity: identity, profileHash: profile ? profile.hash || null : null, compatibility: compatibility,
       owner: profile ? profile.owner || null : null, legacy: profile ? profile.legacy || null : null,
       shotsSkipped: skipped,
       profile: profile, context: s.context || null, canRetryRead: s.canRetryRead === true,
@@ -271,7 +282,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         '<section id="identity-panel" hidden aria-labelledby="identity-heading"><h2 id="identity-heading">Optional: an old title-keyed value</h2><p id="identity-summary"></p><p id="identity-values"></p><button type="button" id="identity-manual">Keep the saved value in Manual</button><button type="button" id="identity-auto">Use Automatic for this profile version</button><p class="muted">This only saves your choice for this exact profile content on this machine. No calibration command is sent.</p></section>' +
         '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> <span id="recovery-confirm-text">I checked this machine and value, and the previous change has finished.</span></label><button type="button" id="recover" disabled>Keep current value</button></section>' +
         '<details id="fit-details"><summary>More details</summary><dl><div><dt>Profile identity</dt><dd id="identity">—</dd></div><div><dt>Manual owner</dt><dd id="owner">—</dd></div><div><dt>Verification checks</dt><dd id="verification">—</dd></div><div><dt>Last suggested value</dt><dd id="target">—</dd></div><div><dt>Last value set</dt><dd id="applied">—</dd></div><div><dt>Shot data used</dt><dd id="coverage">—</dd></div><div><dt>Shot</dt><dd id="shot">—</dd></div><div><dt>Data notes</dt><dd id="warnings">—</dd></div><div><dt>Last update</dt><dd id="result">—</dd></div><div><dt>Support code</dt><dd id="support-code">—</dd></div></dl>' +
-        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. The plugin uses the DE1 that is connected when it reads the machine; there is no serial number to enter. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. A saved Manual value follows the exact profile content on this DE1: renaming keeps it, editing the recipe runs the new content version as Automatic until you choose otherwise, and profiles with the same name but different content never share it.</footer></details>' +
+        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. The plugin uses the DE1 that is connected when it reads the machine; there is no serial number to enter. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. A saved Manual value follows the exact profile content on this DE1: renaming keeps it, editing the recipe runs the new content version as Automatic until you choose otherwise, and profiles with the same name but different content never share it. If Decaid does not report a profile content hash at all, the exact profile name is used instead: editing without renaming keeps the value, the same name shares it, and a rename starts the new name in Automatic while the old name keeps its own value.</footer></details>' +
         '<p class="muted" id="message"></p>' +
         '<nav><button type="button" id="refresh">Check again</button><button type="button" id="close">Close</button></nav></section>' +
         '<script>(' + pageClient.toString() + ')(' + scriptJson(model()) + ',' + scriptJson(returnTo) + ');</script></body></html>' };
@@ -314,8 +325,9 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         text('identity-manual', 'Keep ' + multiplier(identity.value) + ' in Manual for this version');
         text('identity-auto', 'Keep this profile version Automatic');
       }
-      text('identity', m.profileHash ? m.profileHash + ' · ' + (m.identity ? 'needs a choice' : 'exact content version') : 'Host profile hash unavailable');
-      text('owner', m.owner ? (m.owner.title || '—') + ' · ' + (m.owner.hash || '—') + ' · ' + (m.owner.machine || '—') +
+      text('identity', m.profileHash ? m.profileHash + ' · ' + (m.identity ? 'needs a choice' : 'exact content version')
+        : m.compatibility === 'name' ? 'Name-based compatibility mode · exact profile name' : 'Host profile hash unavailable');
+      text('owner', m.owner ? (m.owner.title || '—') + ' · ' + (m.owner.hash || (m.compatibility === 'name' ? 'exact profile name' : '—')) + ' · ' + (m.owner.machine || '—') +
         (m.owner.remembered ? ' · remembered' : '') + (m.owner.unresolved ? ' · inactive until chosen' : '')
         : m.legacy && (m.legacy.active !== null || m.legacy.remembered !== null)
           ? 'Legacy title value ' + multiplier(m.legacy.active !== null ? m.legacy.active : m.legacy.remembered) +

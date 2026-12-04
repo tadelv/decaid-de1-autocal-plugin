@@ -256,7 +256,8 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       unresolved_write_intent: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_outcome_unresolved: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_verification_failed: 'The last change could not be checked on the machine. Do not retry yet; tap Check again to review recovery.',
-      profile_identity_unavailable: 'This Decaid version does not report a profile content hash. Update Decaid to the version that adds the profile identity field, then tap Check again. No calibration change was sent.'
+      profile_identity_unavailable: 'This Decaid version does not report a usable profile content hash for this profile, so calibration is paused. Update Decaid, then tap Check again. No calibration change was sent.',
+      profile_name_unavailable: 'This profile has no usable name for name-based matching, so calibration is paused. Select another profile, then tap Check again. No calibration change was sent.'
     };
     if (typeof messages[reason] === 'string') return messages[reason];
     if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read. Check its connection, then tap Check again to resume.';
@@ -323,6 +324,9 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     var fitted = decisions.find(function (d) { return d.reason === 'new_target' && d.fit && d.fit.fitted; });
     var applied = decisions.find(function (d) { return d.reason === 'applied_verified'; });
     var profile = s.profile || null, manual = profile && profile.mode === 'manual';
+    // A host that predates the additive profile hash is matched by the exact profile name. The weaker identity is
+    // labelled here, in the panel's own words, and never presented as the exact content version.
+    var compatibility = profile && profile.compatibility === 'name' ? 'name' : null;
     var identity = s.identity || null;
     var skipped = s.shotsSkippedWhilePaused || { active: !!s.held, count: 0, lastShotId: null, lastAt: null };
     var remembered = profile && typeof profile.rememberedManual === 'number' ? profile.rememberedManual : null;
@@ -349,24 +353,31 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         ' is not verified now. Check its connection, then tap Check again.'
       : 'No current DE1 detected. Connect a supported DE1, then tap Check again.';
     var help = !s.enabled ? 'Turn on Enable flow calibration in the plugin settings to edit values.'
-      : s.held ? (identity && identity.available === false ? 'Update Decaid so it reports the profile content hash, then tap Check again.' : 'Check the pause message before changing calibration.')
+      : s.held ? (identity && identity.available === false ? 'Update Decaid, then tap Check again.' : 'Check the pause message before changing calibration.')
       : !s.ready || s.stopped ? (detected ? 'Wait until the detected DE1 is connected and calibration is ready.' : unknown)
       : unavailable || !number(value) ? (detected ? 'Check the machine connection, then tap Check again.'
         : !cache.readAt && !cache.error ? 'Checking the machine…' : unknown)
       : !s.canSetMode ? 'Wait for the current change to finish.'
       : 'Auto starts from the value your machine shows now, then uses new shots.' +
+        (compatibility ? ' Name-based compatibility mode matches this profile by its exact name.' : '') +
         (!manual && remembered !== null ? ' Saved Manual ×' + remembered.toFixed(3) + ' is kept for when you choose it.' : '');
     var notice = unavailable ? noticeMessage(unavailable)
       : s.held ? pauseMessage(s.held) + (skipped.count
         ? ' Shots are not being evaluated while calibration is paused; ' + skipped.count + ' shot' + (skipped.count === 1 ? ' has' : 's have') + ' been skipped.'
         : ' Shots are not being evaluated while calibration is paused.')
       : outside ? 'The value on your machine was changed outside this plugin.' : '';
+    if (compatibility && !notice) {
+      notice = 'Name-based compatibility mode: this Decaid version does not report a profile content hash, so the plugin ' +
+        'matches profiles by their exact name on this machine. Editing a profile without renaming it keeps its Manual ' +
+        'value, two profiles with the same name share that value, and a renamed profile starts Automatic while the old ' +
+        'name keeps its own value. Update Decaid to match the exact profile content instead.';
+    }
     return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, controlsHelp: help, notice: notice,
       target: detected ? { model: detected.model, serial: detected.serial } : null,
       lastDetected: lastDetected ? { model: lastDetected.model, serial: lastDetected.serial } : null,
       targetText: detected ? 'Detected DE1: ' + (detected.model ? detected.model + ' · ' : '') + detected.serial : 'No current DE1 detected',
       recovery: s.recovery || null, recoveryText: recoveryMessage(s.recovery), verificationFailure: s.verificationFailure || null,
-      identity: identity, profileHash: profile ? profile.hash || null : null,
+      identity: identity, profileHash: profile ? profile.hash || null : null, compatibility: compatibility,
       owner: profile ? profile.owner || null : null, legacy: profile ? profile.legacy || null : null,
       shotsSkipped: skipped,
       profile: profile, context: s.context || null, canRetryRead: s.canRetryRead === true,
@@ -503,7 +514,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         '<section id="identity-panel" hidden aria-labelledby="identity-heading"><h2 id="identity-heading">Optional: an old title-keyed value</h2><p id="identity-summary"></p><p id="identity-values"></p><button type="button" id="identity-manual">Keep the saved value in Manual</button><button type="button" id="identity-auto">Use Automatic for this profile version</button><p class="muted">This only saves your choice for this exact profile content on this machine. No calibration command is sent.</p></section>' +
         '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> <span id="recovery-confirm-text">I checked this machine and value, and the previous change has finished.</span></label><button type="button" id="recover" disabled>Keep current value</button></section>' +
         '<details id="fit-details"><summary>More details</summary><dl><div><dt>Profile identity</dt><dd id="identity">—</dd></div><div><dt>Manual owner</dt><dd id="owner">—</dd></div><div><dt>Verification checks</dt><dd id="verification">—</dd></div><div><dt>Last suggested value</dt><dd id="target">—</dd></div><div><dt>Last value set</dt><dd id="applied">—</dd></div><div><dt>Shot data used</dt><dd id="coverage">—</dd></div><div><dt>Shot</dt><dd id="shot">—</dd></div><div><dt>Data notes</dt><dd id="warnings">—</dd></div><div><dt>Last update</dt><dd id="result">—</dd></div><div><dt>Support code</dt><dd id="support-code">—</dd></div></dl>' +
-        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. The plugin uses the DE1 that is connected when it reads the machine; there is no serial number to enter. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. A saved Manual value follows the exact profile content on this DE1: renaming keeps it, editing the recipe runs the new content version as Automatic until you choose otherwise, and profiles with the same name but different content never share it.</footer></details>' +
+        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. The plugin uses the DE1 that is connected when it reads the machine; there is no serial number to enter. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. A saved Manual value follows the exact profile content on this DE1: renaming keeps it, editing the recipe runs the new content version as Automatic until you choose otherwise, and profiles with the same name but different content never share it. If Decaid does not report a profile content hash at all, the exact profile name is used instead: editing without renaming keeps the value, the same name shares it, and a rename starts the new name in Automatic while the old name keeps its own value.</footer></details>' +
         '<p class="muted" id="message"></p>' +
         '<nav><button type="button" id="refresh">Check again</button><button type="button" id="close">Close</button></nav></section>' +
         '<script>(' + pageClient.toString() + ')(' + scriptJson(model()) + ',' + scriptJson(returnTo) + ');</script></body></html>' };
@@ -546,8 +557,9 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         text('identity-manual', 'Keep ' + multiplier(identity.value) + ' in Manual for this version');
         text('identity-auto', 'Keep this profile version Automatic');
       }
-      text('identity', m.profileHash ? m.profileHash + ' · ' + (m.identity ? 'needs a choice' : 'exact content version') : 'Host profile hash unavailable');
-      text('owner', m.owner ? (m.owner.title || '—') + ' · ' + (m.owner.hash || '—') + ' · ' + (m.owner.machine || '—') +
+      text('identity', m.profileHash ? m.profileHash + ' · ' + (m.identity ? 'needs a choice' : 'exact content version')
+        : m.compatibility === 'name' ? 'Name-based compatibility mode · exact profile name' : 'Host profile hash unavailable');
+      text('owner', m.owner ? (m.owner.title || '—') + ' · ' + (m.owner.hash || (m.compatibility === 'name' ? 'exact profile name' : '—')) + ' · ' + (m.owner.machine || '—') +
         (m.owner.remembered ? ' · remembered' : '') + (m.owner.unresolved ? ' · inactive until chosen' : '')
         : m.legacy && (m.legacy.active !== null || m.legacy.remembered !== null)
           ? 'Legacy title value ' + multiplier(m.legacy.active !== null ? m.legacy.active : m.legacy.remembered) +
@@ -771,7 +783,7 @@ function createPlugin(host) {
   // authorize it. The active profile identity is keyed by the host content hash for Manual ownership.
   var enabled = false, target = null, stopped = true, ready = false, hydrated = false, held = null;
   var generation = 0, activeKey = null, activeTitle = null, activeHash = null, pending = null, waiting = null, retryQueued = false, lastRetry = 0, controlBusy = false;
-  var identityState = null;
+  var identityState = null, hashCapable = false;
   var chain = Promise.resolve(), decisions = [], db = empty(), readStops = [];
   var skippedShots = { count: 0, lastShotId: null, lastAt: null, ids: [] };
   var workflowCheck = null, workflowRevision = 0, recovering = false, recovery = null;
@@ -808,6 +820,58 @@ function createPlugin(host) {
   function entry(map, hash) { var e = map && hash ? map[hash] : null; return e && typeof e.value === 'number' ? e.value : undefined; }
   function bind(m, hash) { return entry(m && m.bindings, hash); }
   function remembered(m, hash) { return entry(m && m.remembered, hash); }
+  // A host that predates the additive `workflow.profileHash` genuinely omits the field. Its identity is the old exact
+  // title namespace, kept exactly as 2.0.x stored it: the active override is the latest saved choice and the manual map
+  // keeps the remembered (or older) value. Those maps are never mixed with the hash-owned ones, nothing is translated
+  // between them, and a profile is only ever matched by its exact name -- no folding, trimming or other normalization.
+  function activeName(m, title) {
+    var value = m && m.overrides && typeof title === 'string' ? m.overrides[manualKey(title)] : undefined;
+    return grid(value) ? value : undefined;
+  }
+  function keptName(m, title) {
+    var value = m && m.manual && typeof title === 'string' ? m.manual[manualKey(title)] : undefined;
+    return grid(value) ? value : undefined;
+  }
+  // The active and remembered Manual value of exactly the profile a snapshot identifies, in whichever namespace owns it.
+  // `activeManual` is the value authorized to be applied; `ownedManual` is what the profile reports as its Manual
+  // choice, which includes a storage-only (staged) hash value that only an explicit Manual selection may apply.
+  function activeManual(m, s) { return validHash(s.hash) ? activeBinding(m, s.hash) : activeName(m, s.title); }
+  function ownedManual(m, s) { return validHash(s.hash) ? bind(m, s.hash) : activeName(m, s.title); }
+  function rememberedManual(m, s) { return validHash(s.hash) ? remembered(m, s.hash) : keptName(m, s.title); }
+  // Manual ownership is written into the namespace its identity lives in. The hash maps are never fed a name and the
+  // name maps are never fed a hash, so a host upgrade or downgrade can neither promote nor lose either choice.
+  function storeManual(m, s, value, at) {
+    if (validHash(s.hash)) {
+      m.bindings[s.hash] = { value: value, title: s.title, at: at };
+      m.remembered[s.hash] = { value: value, title: s.title, at: at };
+    } else {
+      // The old title namespace is written the way 2.0.x wrote it: the active override plus the remembered copy.
+      m.overrides[manualKey(s.title)] = value;
+      m.manual[manualKey(s.title)] = value;
+    }
+  }
+  // The optional rebinding offer only exists for a hash-owned identity: on a host without the field the exact name is
+  // the identity itself, so its record is never also reported as an older unresolved source.
+  function legacySourceFor(m, s) { return validHash(s.hash) ? legacySource(m, s.title) : null; }
+  // The host's additive content hash is the identity authority whenever it is reported. Only a field that is genuinely
+  // absent selects the old name-based identity, and only on a host that has not already reported a valid hash in this
+  // live session: a value that is present but unusable (null, empty, another type, a malformed string) is never an
+  // absence, and a field that disappears after one valid read keeps the existing pause instead of silently downgrading
+  // that host. This is one in-memory observation, not a capability registry: nothing about it is stored or sniffed.
+  function workflowIdentity(workflow) {
+    var hash = workflow && typeof workflow === 'object' ? workflow.profileHash : undefined;
+    if (hash === undefined) {
+      if (hashCapable) throw new Error('profile_identity_unavailable');
+      return null;
+    }
+    if (!validHash(hash)) throw new Error('profile_identity_unavailable');
+    hashCapable = true;
+    return hash;
+  }
+  // A name-based identity needs a usable exact name, because that name is the whole identity in that namespace.
+  function exactName(title) {
+    if (typeof title !== 'string' || !title.trim()) throw new Error('profile_name_unavailable');
+  }
   // A storage-only identity choice records the value and mode without authorization to send it. Only a separate explicit
   // Manual selection clears the staged marker, so a restart or a profile event can never apply (or silently drop) it.
   function activeBinding(m, hash) {
@@ -823,13 +887,14 @@ function createPlugin(host) {
     if (m && m.manual && grid(m.manual[key])) return { key: key, value: m.manual[key] };
     return null;
   }
-  // Operator policy: the mode is a straight per-machine lookup by exact host content hash. A version with an active
-  // Manual choice keeps it; every other version, including a new or edited content hash, is Automatic by default and
-  // needs no confirmation. Only a profile without the host-computed hash is unresolvable and still pauses every write.
-  // Unresolved legacy title data is an optional, storage-only rebinding offer, never a machine-wide blocker.
+  // Operator policy: the mode is a straight per-machine lookup by the identity the host reports. A version with an
+  // active Manual choice keeps it; every other version, including a new or edited content hash, is Automatic by default
+  // and needs no confirmation. Only a hash-owned identity with unresolved title data offers the optional rebinding, and
+  // a host that omits the field entirely is already resolved by the exact name. Unresolved legacy title data is an
+  // optional, storage-only rebinding offer, never a machine-wide blocker.
   function identityIssue(s) {
-    if (!validHash(s.hash)) return { reason: 'profile_identity_unavailable', available: false, hash: null,
-      title: s.title || null, key: s.key || null, serial: s.serial || null, source: null, value: null };
+    // A name-based identity is already resolved by the exact name, so there is nothing to rebind and nothing to pause.
+    if (!validHash(s.hash)) return null;
     var m = db.machines['s:' + s.serial];
     if (!m || bind(m, s.hash) !== undefined) return null;
     var legacy = legacySource(m, s.title);
@@ -840,10 +905,11 @@ function createPlugin(host) {
   // The discovered target is the only machine identity the plugin reports; it is never read from settings or history.
   function targetSerial() { return target ? target.serial : null; }
   function holdIdentity(issue) { if (hold(issue.reason)) identityState = issue; }
+  function identityHeld() { return held === 'profile_identity_unavailable' || held === 'profile_name_unavailable'; }
   function identityView() {
-    if (held === 'profile_identity_unavailable') {
-      var unavailable = identityState && identityState.reason === 'profile_identity_unavailable' ? identityState
-        : { reason: 'profile_identity_unavailable', available: false, hash: null, title: activeTitle, key: activeKey,
+    if (identityHeld()) {
+      var unavailable = identityState && identityState.reason === held ? identityState
+        : { reason: held, available: false, hash: null, title: activeTitle, key: activeKey,
           serial: targetSerial(), source: null, value: null };
       return Object.assign({}, unavailable, { context: identityContext(), profileKey: activeKey, profileHash: null });
     }
@@ -855,7 +921,8 @@ function createPlugin(host) {
   // identity never sends a command and never recalls another content version's target or baseline. New shots can then
   // teach it. The same starting point is written by an explicit Automatic choice for that version.
   function autoStart(m, s, source) {
-    m.identityResolved[s.hash] = { mode: 'auto', source: source || null, at: new Date().toISOString() };
+    // A content version is a hash-namespace concept; a name-based identity keeps its own {title,version,steps} record.
+    if (validHash(s.hash)) m.identityResolved[s.hash] = { mode: 'auto', source: source || null, at: new Date().toISOString() };
     m.expected = s.value;
     m.programs[s.key] = { target: s.value, applied: s.value };
   }
@@ -1118,9 +1185,10 @@ function createPlugin(host) {
       return snapshot().catch(function (error) {
         if (error.cancelledRead || stopped) return;
         var reason = String(error.message || error);
-        // A host that stops reporting the profile content hash is an unsupported host, not a lost machine: the target
-        // stays bound and only the identity guidance is reported. Every other failure is the lost-connection path.
-        if (reason === 'profile_identity_unavailable') {
+        // A host that stops reporting a usable profile identity is an unsupported host, not a lost machine: the target
+        // stays bound and only the identity guidance is reported. A name-based identity is unaffected, because the
+        // exact name is still read normally. Every other failure is the lost-connection path.
+        if (reason === 'profile_identity_unavailable' || reason === 'profile_name_unavailable') {
           holdIdentity({ reason: reason, available: false, hash: null, title: activeTitle, key: activeKey,
             serial: targetSerial(), source: null, value: null });
           return;
@@ -1149,8 +1217,12 @@ function createPlugin(host) {
     var info = await get('/machine/info');
     var seen = identity(info);
     var workflow = await get('/workflow');
-    // The host-computed content hash is the only Manual identity authority. It is never derived here.
-    if (!validHash(workflow.profileHash)) throw new Error('profile_identity_unavailable');
+    // The host-computed content hash is the only content identity authority; it is never derived here. A host that
+    // genuinely omits the field is identified by the exact profile name instead. The profile itself is validated the
+    // same way in both modes, so an unreadable profile is never mistaken for an identity limitation.
+    var hash = workflowIdentity(workflow);
+    var programKey = key(workflow && workflow.profile);
+    if (hash === null) exactName(workflow.profile.title);
     var machineState = await get('/machine/state');
     var calibration = await get('/machine/calibration');
     var closing = identity(await get('/machine/info'));
@@ -1159,8 +1231,8 @@ function createPlugin(host) {
     if (await inventory() !== device) throw new Error('machine_changed');
     if (!same(seen, closing)) throw new Error('machine_changed');
     if (!grid(calibration.flowMultiplier)) throw new Error('unsupported_live_multiplier');
-    var observed = { serial: seen.serial, model: seen.model, device: device, key: key(workflow.profile), title: workflow.profile.title,
-      hash: workflow.profileHash,
+    var observed = { serial: seen.serial, model: seen.model, device: device, key: programKey, title: workflow.profile.title,
+      hash: hash,
       state: machineState.state && machineState.state.state,
       safe: safe(machineState.state), value: Math.round(calibration.flowMultiplier * 1000) / 1000 };
     observeTarget(observed);
@@ -1185,13 +1257,15 @@ function createPlugin(host) {
     var check = (async function () {
       var w = await readWithRetry(function () { return get('/workflow'); });
       if (stopped || rev !== workflowRevision) return null;
-      if (!validHash(w.profileHash)) throw new Error('profile_identity_unavailable');
-      var next = { key: key(w.profile), title: w.profile.title, hash: w.profileHash };
+      var hash = workflowIdentity(w);
+      var programKey = key(w && w.profile);
+      if (hash === null) exactName(w.profile.title);
+      var next = { key: programKey, title: w.profile.title, hash: hash };
       return { changed: syncProfile(next), token: generation };
     })().catch(function (error) {
       if (!stopped && rev === workflowRevision) {
         var reason = String(error.message || error);
-        if (reason === 'profile_identity_unavailable') holdIdentity({ reason: reason, available: false, hash: null,
+        if (reason === 'profile_identity_unavailable' || reason === 'profile_name_unavailable') holdIdentity({ reason: reason, available: false, hash: null,
           title: activeTitle, key: activeKey, serial: targetSerial(), source: null, value: null });
         else hold(reason);
       }
@@ -1223,12 +1297,12 @@ function createPlugin(host) {
     activeKey = s.key; activeTitle = s.title; activeHash = s.hash;
     var m = record(s);
     if (!m) m = db.machines['s:' + s.serial] = machineRecord(s);
-    if (m.expected !== s.value && activeBinding(m, s.hash) !== undefined) throw new Error('external_change_detected');
+    if (m.expected !== s.value && activeManual(m, s) !== undefined) throw new Error('external_change_detected');
     if (m.expected !== s.value) m.baseline = s.value;
     m.expected = s.value;
     // Record which mode this exact content version is used in on this machine. An unseen version is adopted as
     // Automatic (operator default) without a command; a Manual choice for it is restored by the activation below.
-    if (!m.identityResolved[s.hash]) {
+    if (validHash(s.hash) && !m.identityResolved[s.hash]) {
       // Being first seen across a restart is still a first sight. A version without a Manual choice always persists
       // its own live starting point -- whether or not an automatic record already exists under its {title, version,
       // steps} key -- so neither another content version's record nor the machine baseline can ever be recalled for
@@ -1242,8 +1316,8 @@ function createPlugin(host) {
     if (stopped || token !== generation || final.key !== s.key || final.hash !== s.hash || final.value !== s.value || !final.safe) throw new Error('startup_context_changed');
     ready = true;
     note('armed_for_new_shots', { serial: s.serial, model: s.model, current: s.value, profileHash: s.hash, queuedWriteProtection: 'best_effort_only' });
-    // Only an active Manual choice for this exact content version is ever applied here; a staged or legacy value never is.
-    if (bind(m, s.hash) !== undefined) await activate(token);
+    // Only an active Manual choice for this exact identity is ever applied here; a staged or legacy value never is.
+    if (activeManual(m, s) !== undefined) await activate(token);
   }
   async function fenceHistory(m) {
     var history = await readWithRetry(function () { return get('/shots?limit=1&offset=0&order=desc'); });
@@ -1259,7 +1333,11 @@ function createPlugin(host) {
     }
     var m = record(s);
     if (m.expected !== s.value) {
-      if (bind(m, s.hash) === undefined) { m.baseline = s.value; m.expected = s.value; }
+      // An outside edit is only adopted when nothing is owned for this identity. A Manual choice -- hash-owned or
+      // name-owned -- keeps its saved baseline and expectation so the operator's value is never replaced by a value
+      // changed outside this plugin. `ownedManual` is the namespace-aware form of the hash binding test this branch
+      // has always used (it still counts a storage-only staged choice, exactly like `bind`).
+      if (ownedManual(m, s) === undefined) { m.baseline = s.value; m.expected = s.value; }
       hold('external_change_detected'); await save(); return false;
     }
     return true;
@@ -1285,7 +1363,10 @@ function createPlugin(host) {
     }
     var command = Math.round(p.target * 1000) / 1000;
     if (!grid(command)) throw new Error('invalid_command');
-    db.pending = { serial: p.serial, model: s.model, key: p.key, hash: p.hash, shotId: p.shotId, expected: s.value, command: command, kind: p.kind };
+    // The durable intent may omit the hash, but this authorization is bound to the identity it was planned under:
+    // `null` is an explicit name identity, so a hash that appears in a fresh reading invalidates it here, at a deferred
+    // dispatch and on the post-dispatch verification alike.
+    db.pending = { serial: p.serial, model: s.model, key: p.key, hash: validHash(p.hash) ? p.hash : undefined, shotId: p.shotId, expected: s.value, command: command, kind: p.kind };
     await save();
     // Best effort only: no host-side execution-time compare-and-set exists yet.
     await settleWorkflow();
@@ -1357,16 +1438,20 @@ function createPlugin(host) {
     }
     // shortcut: trial IDs grow monotonically; retain replay protection when compacting for long-term use.
     m.highWater = stamp; m.consumed.push(id);
-    // Historical shots may predate the host hash. They are never attributed to Manual by title. Two different things
+    // Historical shots may predate the host hash. They are never attributed to Manual by title. Three different things
     // are set aside here: a known content version with an active Manual binding (that hash is the authority for this
-    // shot), and an unidentifiable shot while the active profile is Manual (an exclusion that protects that current
-    // choice from evidence nobody can attribute; it proves nothing about which version the shot used).
+    // shot), an unidentifiable shot while the active profile is Manual (an exclusion that protects that current choice
+    // from evidence nobody can attribute), and -- on a host whose live workflow never reports a hash -- the old
+    // exact-title rule, where a shot for a profile that is Manual by name is excluded exactly as it was before the field
+    // existed. A hash embedded in that historical shot is history, never proof that the current workflow reports one, so
+    // it cannot cancel the name exclusion; the hash-capable-host exclusions stay exactly as they were.
     var knownManualHash = validHash(shotHash) && bind(m, shotHash) !== undefined;
-    var unidentifiableForCurrentManual = !validHash(shotHash) && programKey === activeKey && bind(m, activeHash) !== undefined;
-    if (knownManualHash || unidentifiableForCurrentManual) {
+    var unidentifiableForCurrentManual = !validHash(shotHash) && programKey === activeKey && validHash(activeHash) && bind(m, activeHash) !== undefined;
+    var unidentifiableForCurrentName = !validHash(activeHash) && activeName(m, shot.workflow.profile.title) !== undefined;
+    if (knownManualHash || unidentifiableForCurrentManual || unidentifiableForCurrentName) {
       await save(); note('manual_shot_ignored', { shotId: id, profileKey: programKey,
         profileHash: knownManualHash ? shotHash : null,
-        basis: knownManualHash ? 'known_manual_hash' : 'unidentifiable_current_manual_exclusion' }); return;
+        basis: knownManualHash ? 'known_manual_hash' : unidentifiableForCurrentManual ? 'unidentifiable_current_manual_exclusion' : 'unidentifiable_current_name_exclusion' }); return;
     }
     var fit = experimentalFitFlow(shot);
     if (!alive(token)) return;
@@ -1376,7 +1461,7 @@ function createPlugin(host) {
     note(fit.fitted ? 'new_target' : 'no_fit', { shotId: id, shotTimestamp: shot.timestamp,
       historicalMultiplier: machine.flowCalibration, fit: fit });
     if (!fit.fitted || !alive(token) || activeKey !== programKey) return;
-    pending = { token: token, serial: bound.serial, key: programKey, hash: validHash(shotHash) ? shotHash : activeHash,
+    pending = { token: token, serial: bound.serial, key: programKey, hash: validHash(activeHash) ? (validHash(shotHash) ? shotHash : activeHash) : null,
       target: fit.multiplier, shotId: id, kind: 'learning' };
     await apply();
   }
@@ -1390,16 +1475,22 @@ function createPlugin(host) {
     if (!alive(token) || activeKey !== original || s.key !== activeKey || pending !== owned) return;
     // A storage-only (staged) binding deliberately has no authorization to apply: even the first start after a restart
     // keeps the machine value until a separate explicit Manual selection. A profile event never upgrades it either.
-    var m = record(s), saved = m.programs[s.key], manual = activeBinding(m, s.hash);
-    if (bind(m, s.hash) !== undefined && manual === undefined) return;
+    var m = record(s), saved = m.programs[s.key], manual = activeManual(m, s);
+    if (validHash(s.hash) && bind(m, s.hash) !== undefined && manual === undefined) return;
     // Automatic uses the automatic key it already knows. A content version this machine has not started yet is adopted
     // from the value it reads now: discovering a new hash never recalls another version's target or baseline, and it
     // never sends a command. Only genuinely new shots can then teach it.
     // A known content version can still have no record under its own {title, version, steps} key: a metadata-only rename
     // keeps the host hash but not that key. Automatic has nothing to recall there either, so the live value is adopted
     // for that key -- the machine baseline and another key's record are never sent, and the other records stay as they are.
-    var identity = m.identityResolved && m.identityResolved[s.hash];
-    if (manual === undefined && (!identity || !saved)) return adoptAuto(token, s);
+    var identity = validHash(s.hash) ? m.identityResolved && m.identityResolved[s.hash] : undefined;
+    // Adoption is storage-only and covers only an identity the machine has no Automatic record for. A content version
+    // is known through its resolution marker even when a metadata rename left no record under its current key; a
+    // name-compatible identity is its own group (the exact name is the identity), so a known group keeps its guarded
+    // recall and only a genuinely missing one is adopted from the live value. Neither the machine baseline nor another
+    // identity's record is ever sent for it.
+    var unseen = validHash(s.hash) ? (!identity || !saved) : !saved;
+    if (manual === undefined && unseen) return adoptAuto(token, s);
     var planned = { token: token, serial: s.serial, key: s.key, hash: s.hash,
       target: manual !== undefined ? manual : saved && saved.applied !== null ? saved.applied : m.baseline,
       shotId: null, kind: manual !== undefined ? 'manual' : saved && saved.applied !== null ? 'recall' : 'baseline' };
@@ -1443,11 +1534,12 @@ function createPlugin(host) {
       if (manual !== undefined) {
         // A Manual choice may still not overwrite a value the machine changed outside this plugin.
         if (!await check(s, token, { key: activeKey, serial: s.serial, hash: s.hash })) return;
-        if (bind(m, s.hash) === manual) {
+        if (ownedManual(m, s) === manual) {
           // Choosing the same saved value again is still an explicit application: the guarded activation decides
-          // whether the machine already matches (no write) or must receive the stored value once. A value saved by a
-          // storage-only identity choice becomes applicable only here, never by a restart or a profile event.
-          if (activeBinding(m, s.hash) === undefined) { m.bindings[s.hash].staged = false; await save(); }
+          // whether the machine already matches (no write) or must receive the stored value once. Only the hash
+          // namespace has a storage-only (staged) choice, and it becomes applicable only here, never by a restart or a
+          // profile event.
+          if (validHash(s.hash) && activeBinding(m, s.hash) === undefined) { m.bindings[s.hash].staged = false; await save(); }
           await activate(token);
           code = pending ? 202 : 200; result = { saved: true, profile: s.title, mode: body.mode, waiting: code === 202 }; return;
         }
@@ -1470,21 +1562,22 @@ function createPlugin(host) {
         m.highWater = previousWater; code = 409; result = { error: 'stale_context' }; return;
       }
       generation++; token = generation; pending = null;
-      var at = new Date().toISOString(), legacy = legacySource(m, s.title);
+      var at = new Date().toISOString(), legacy = legacySourceFor(m, s);
       if (manual === undefined) {
         // Rebase only this profile's automatic record and the expected machine value to the live multiplier. An older
         // automatic value, the machine baseline and the remembered Manual value are never used as the starting point;
         // the remembered Manual value is kept for an explicit later choice.
-        delete m.bindings[s.hash];
+        if (validHash(s.hash)) delete m.bindings[s.hash];
+        // The old title namespace keeps its own rule: Automatic clears the active override only.
+        else delete m.overrides[manualKey(s.title)];
         if (legacy) m.legacyResolved[legacy.key] = { hash: s.hash, mode: 'auto', at: at };
         autoStart(m, s, legacy ? legacy.key : null);
         // Reuse the existing monotonic exclusion fence: a shot recorded before this explicit start must not teach it,
         // even when the history was empty and the latest history entry is older than that delayed shot.
         m.recoveryCutoff = Math.max(typeof m.recoveryCutoff === 'number' ? m.recoveryCutoff : -Infinity, Date.now());
       } else {
-        m.bindings[s.hash] = { value: manual, title: s.title, at: at };
-        m.remembered[s.hash] = { value: manual, title: s.title, at: at };
-        m.identityResolved[s.hash] = { mode: 'manual', source: legacy ? legacy.key : null, at: at };
+        storeManual(m, s, manual, at);
+        if (validHash(s.hash)) m.identityResolved[s.hash] = { mode: 'manual', source: legacy ? legacy.key : null, at: at };
         if (legacy) m.legacyResolved[legacy.key] = { hash: s.hash, mode: 'manual', value: manual, at: at };
       }
       await save();
@@ -1531,7 +1624,7 @@ function createPlugin(host) {
   }
   function canRetryRead() {
     return enabled && !stopped && hydrated && (retryable(held) ||
-      ['enable_only_while_idle', 'startup_context_changed', 'profile_identity_unavailable'].indexOf(held) >= 0) &&
+      ['enable_only_while_idle', 'startup_context_changed', 'profile_identity_unavailable', 'profile_name_unavailable'].indexOf(held) >= 0) &&
       db.pending === null && !waiting && !controlBusy && !recovering && !workflowCheck;
   }
   function canReviewCurrent() {
@@ -1557,14 +1650,14 @@ function createPlugin(host) {
         await settleWorkflow();
         var s = await snapshot();
         function matches(seen) {
-          var m = record(seen), mode = m && bind(m, seen.hash) !== undefined ? 'manual' : 'auto';
+          var m = record(seen), mode = m && ownedManual(m, seen) !== undefined ? 'manual' : 'auto';
           return enabled && !stopped && hydrated && generation === token && held === paused && db.pending === null &&
             seen.safe && seen.serial === (target ? target.serial : '') && seen.key === s.key && seen.hash === s.hash && seen.value === s.value &&
             (selected === null || activeKey === selected && seen.key === selected) &&
             (!accept || body.context === reviewContext() && seen.value === reviewed.value && mode === reviewed.mode);
         }
         if (!matches(s)) return;
-        var current = record(s), manual = current && bind(current, s.hash);
+        var current = record(s), manual = current && ownedManual(current, s);
         if (!accept && current && (current.expected !== s.value || manual !== undefined && manual !== s.value)) {
           syncProfile(s); hold('calibration_value_review_required');
           result = { error: 'calibration_value_review_required' }; return;
@@ -1575,16 +1668,15 @@ function createPlugin(host) {
         m.recoveryCutoff = Math.max(typeof m.recoveryCutoff === 'number' ? m.recoveryCutoff : -Infinity, Date.now());
         if (!matches(await snapshot())) return;
         if (accept) {
-          prepared.lastRecovery = { authority: 'operator_accepted_current', serial: s.serial, profileKey: s.key, profileHash: s.hash,
+          prepared.lastRecovery = { authority: 'operator_accepted_current', serial: s.serial, profileKey: s.key, profileHash: validHash(s.hash) ? s.hash : undefined,
             mode: reviewed.mode, value: s.value, previousExpected: m.expected, calibrationCommandSent: false, at: new Date().toISOString() };
           m.expected = s.value;
-          var at = new Date().toISOString(), acceptedLegacy = legacySource(m, s.title);
+          var at = new Date().toISOString(), acceptedLegacy = legacySourceFor(m, s);
           if (reviewed.mode === 'manual') {
-            m.bindings[s.hash] = { value: s.value, title: s.title, at: at };
-            m.remembered[s.hash] = { value: s.value, title: s.title, at: at };
-            m.identityResolved[s.hash] = { mode: 'manual', at: at };
+            storeManual(m, s, s.value, at);
+            if (validHash(s.hash)) m.identityResolved[s.hash] = { mode: 'manual', at: at };
           } else {
-            m.identityResolved[s.hash] = { mode: 'auto', at: at };
+            if (validHash(s.hash)) m.identityResolved[s.hash] = { mode: 'auto', at: at };
             m.programs[s.key] = { target: s.value, applied: s.value };
           }
           if (acceptedLegacy) m.legacyResolved[acceptedLegacy.key] = { hash: s.hash, mode: reviewed.mode, at: at };
@@ -1659,7 +1751,7 @@ function createPlugin(host) {
       try {
         await settleWorkflow();
         var s = await snapshot(); syncProfile(s);
-        var intent = db.pending, m = record(s), manual = m ? bind(m, s.hash) : undefined;
+        var intent = db.pending, m = record(s), manual = m ? ownedManual(m, s) : undefined;
         var mode = manual === undefined ? 'auto' : 'manual';
         // A differing read-back is no longer a blocking reason: the explicit reload request accepts it.
         // Neither is a profile that changed during verification: the review moves to the profile that is active
@@ -1721,7 +1813,7 @@ function createPlugin(host) {
       await settleWorkflow();
       var s = await snapshot();
       if (!matches(s)) { code = 409; result = { error: 'recovery_context_changed' }; return; }
-      var current = record(s), manualNow = current ? bind(current, s.hash) : undefined;
+      var current = record(s), manualNow = current ? ownedManual(current, s) : undefined;
       var mode = manualNow === undefined ? 'auto' : 'manual';
       if (reload && mode !== reviewed.mode) { code = 409; result = { error: 'recovery_context_changed' }; return; }
       if (!reload) mode = 'manual';
@@ -1753,7 +1845,7 @@ function createPlugin(host) {
       // Audit the selected profile state this reload replaces, not only the old intent.
       var previous = !reload ? null : prior ? prior.previous : { expected: m.expected, baseline: m.baseline,
         program: m.programs[s.key] === undefined ? null : JSON.parse(JSON.stringify(m.programs[s.key])),
-        override: bind(m, s.hash) === undefined ? null : bind(m, s.hash) };
+        override: ownedManual(m, s) === undefined ? null : ownedManual(m, s) };
       await fenceHistory(m);
       // Keep an earlier cutoff: a rewound host clock must not widen the pre-recovery shot exclusion.
       var cutoff = Math.max(typeof m.recoveryCutoff === 'number' ? m.recoveryCutoff : -Infinity, Date.now()), at = new Date().toISOString();
@@ -1761,29 +1853,27 @@ function createPlugin(host) {
       if (!matches(final)) { code = 409; result = { error: 'recovery_context_changed' }; return; }
       // The operator accepts ONLY the freshly read value; the old command is never treated as verified.
       m.expected = s.value;
-      var recoveredLegacy = legacySource(m, s.title);
+      var recoveredLegacy = legacySourceFor(m, s);
       if (reload) {
         // Delayed pre-recovery shots must not teach Auto, even when history is otherwise empty.
         m.recoveryCutoff = cutoff;
         if (mode === 'manual') {
-          m.bindings[s.hash] = { value: s.value, title: s.title, at: at };
-          m.remembered[s.hash] = { value: s.value, title: s.title, at: at };
-          m.identityResolved[s.hash] = { mode: 'manual', at: at };
+          storeManual(m, s, s.value, at);
+          if (validHash(s.hash)) m.identityResolved[s.hash] = { mode: 'manual', at: at };
         } else {
-          m.identityResolved[s.hash] = { mode: 'auto', at: at };
+          if (validHash(s.hash)) m.identityResolved[s.hash] = { mode: 'auto', at: at };
           m.programs[s.key] = { target: s.value, applied: s.value };
         }
       } else {
-        m.bindings[s.hash] = { value: s.value, title: s.title, at: at };
-        m.remembered[s.hash] = { value: s.value, title: s.title, at: at };
-        m.identityResolved[s.hash] = { mode: 'manual', at: at };
+        storeManual(m, s, s.value, at);
+        if (validHash(s.hash)) m.identityResolved[s.hash] = { mode: 'manual', at: at };
       }
       if (recoveredLegacy) m.legacyResolved[recoveredLegacy.key] = mode === 'manual'
         ? { hash: s.hash, mode: mode, value: s.value, at: at } : { hash: s.hash, mode: mode, at: at };
       prepared.lastRecovery = reload ? { previousIntent: prior ? prior.previousIntent : JSON.parse(JSON.stringify(originalIntent)),
         authority: 'operator_confirmed_reload_current', status: 'prepared', intent: intent, attempts: prior ? prior.attempts + 1 : 1,
         firstAt: prior ? prior.firstAt : at,
-        mode: mode, serial: s.serial, profileKey: s.key, profileTitle: s.title, profileHash: s.hash, value: s.value, command: originalIntent.command,
+        mode: mode, serial: s.serial, profileKey: s.key, profileTitle: s.title, profileHash: validHash(s.hash) ? s.hash : undefined, value: s.value, command: originalIntent.command,
         previous: previous, cutoff: cutoff, confirmedSettled: true, calibrationCommandSent: false, at: at }
         : { previousIntent: JSON.parse(JSON.stringify(originalIntent)), authority: 'operator_confirmed_manual',
           serial: s.serial, profileKey: s.key, value: s.value, confirmedSettled: true, at: at };
@@ -1969,31 +2059,33 @@ function createPlugin(host) {
   }
   function status() {
       // The detected DE1 is reported as an identity, never as a write authority; Manual ownership is per machine and
-      // per exact host content hash.
+      // per identity namespace: the exact host content hash, or the exact profile name on a host that omits it.
       var m = target ? db.machines['s:' + target.serial] : null;
-      var manual = m && activeHash ? bind(m, activeHash) : undefined;
-      var memory = m && activeHash ? remembered(m, activeHash) : undefined;
+      var present = { hash: activeHash, title: activeTitle };
+      var manual = m && activeTitle ? ownedManual(m, present) : undefined;
+      var memory = m && activeTitle ? rememberedManual(m, present) : undefined;
       var identity = identityView();
       var owner = null;
       if (manual !== undefined) owner = { hash: activeHash, title: activeTitle, value: manual, machine: target.serial, remembered: false,
-        awaitingApply: activeBinding(m, activeHash) === undefined };
+        awaitingApply: validHash(activeHash) && activeBinding(m, activeHash) === undefined };
       else if (memory !== undefined) owner = { hash: activeHash, title: activeTitle, value: memory, machine: target.serial, remembered: true };
       else if (identity && typeof identity.value === 'number') owner = { hash: identity.source || identity.hash, title: identity.title,
         value: identity.value, machine: target.serial, remembered: false, unresolved: true };
       var legacy = null;
-      if (m && activeTitle) {
+      if (m && activeTitle && validHash(activeHash)) {
         var source = manualKey(activeTitle), active = m.overrides && grid(m.overrides[source]) ? m.overrides[source] : undefined;
         var kept = m.manual && grid(m.manual[source]) ? m.manual[source] : undefined;
         if (active !== undefined || kept !== undefined) legacy = { source: source, active: active === undefined ? null : active,
           remembered: kept === undefined ? null : kept, resolved: !!(m.legacyResolved && m.legacyResolved[source]) };
       }
-      var unavailable = identity && identity.reason === 'profile_identity_unavailable';
+      var unavailable = !!identity && identity.available === false;
     return { plugin: { id: ID, version: VERSION }, enabled: enabled, ready: ready, stopped: stopped,
       canSetMode: canSetMode(), canRetryRead: canRetryRead(), context: context(),
       profile: activeKey ? { key: activeKey, hash: unavailable ? null : activeHash, title: activeTitle,
         mode: unavailable ? 'unresolved' : manual === undefined ? 'auto' : 'manual',
+        compatibility: !unavailable && !validHash(activeHash) ? 'name' : null,
         manualValue: manual === undefined ? null : manual, rememberedManual: memory === undefined ? null : memory,
-        awaitingApply: manual !== undefined && activeBinding(m, activeHash) === undefined,
+        awaitingApply: manual !== undefined && validHash(activeHash) && activeBinding(m, activeHash) === undefined,
         owner: owner, legacy: legacy } : null,
       identity: identity,
       calibrationWritesAllowed: enabled && ready && !stopped && !held,
