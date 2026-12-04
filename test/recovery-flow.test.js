@@ -22,6 +22,7 @@ function runtime(saved) {
       if (path === '/api/v1/machine/info' && h.infoUnavailable) return { ok: false, status: 503, json: async () => ({}) };
       let body;
       if (path === '/api/v1/machine/info') body = h.machine;
+      else if (path === '/api/v1/devices') body = [{ name: 'DE1 machine', id: 'usb-' + h.machine.serialNumber, type: 'machine', state: 'connected', available: true }];
       else if (path === '/api/v1/workflow') body = h.workflow;
       else if (path === '/api/v1/machine/state') body = { state: { state: h.state } };
       else if (path === '/api/v1/machine/calibration') {
@@ -45,7 +46,7 @@ function runtime(saved) {
     return await h.handle({ endpoint: 'mode', method: 'POST', body: { mode, value, profileKey: s.profile && s.profile.key, context: s.context } });
   };
   h.start = async () => {
-    plugin.onLoad({ Enabled: true, ExpectedSerial: serial });
+    plugin.onLoad({ Enabled: true });
     await plugin.onEvent({ name: 'storageRead', payload: { key: 'calibration-v2', value: stored } });
   };
   return h;

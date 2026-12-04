@@ -1,16 +1,21 @@
-function createFlowCalibrationUI(host, read, state, pin, models) {
+function createFlowCalibrationUI(host, read, state, models, report) {
   'use strict';
-  var cache = { value: null, readAt: null, error: null }, revision = 0, closed = false, inflight = null, pushed = null;
+  var cache = { value: null, readAt: null, error: null, machine: null }, revision = 0, closed = false, inflight = null, pushed = null;
   var open = { type: 'open', view: 'calibration', presentation: 'overlay', fit: true, closeOnShot: true };
   function number(n) { return typeof n === 'number' && isFinite(n) && n > 0; }
   function fixed(n) { return typeof n === 'number' && isFinite(n) ? '×' + n.toFixed(3) : '—'; }
-  function matches(info) {
-    return info && models.indexOf(info.model) >= 0 && pin() && String(info.serialNumber) === pin();
+  // Identity is read from the selected machine's info only. The controller binds to the same source, so a valid
+  // supported model with a real serial is all this panel needs; nothing here selects or confirms a machine.
+  function identity(info) {
+    if (!info || typeof info.model !== 'string' || typeof info.serialNumber !== 'string' ||
+        !info.model.trim() || !info.serialNumber.trim()) throw new Error('invalid_machine_identity');
+    if (info.serialNumber === '0') throw new Error('invalid_machine_identity');
+    if (models.indexOf(info.model) < 0) throw new Error('unsupported_machine');
+    return { model: info.model, serial: info.serialNumber };
   }
   function pauseMessage(reason) {
     var messages = {
-      wrong_machine: 'Connect the DE1 selected in the plugin settings before continuing.',
-      expected_serial_required: 'Enter your DE1 serial number in the plugin settings first.',
+      wrong_machine: 'Reconnect the DE1 that holds the paused change before continuing.',
       external_change_detected: 'The value was changed outside this plugin. Check it before continuing.',
       calibration_value_review_required: 'The current value differs from the saved calibration. Review it below to resume.',
       enable_only_while_idle: 'Wait until your machine is idle, then tap Check again.',
@@ -58,10 +63,25 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       (r.action === 'accept_current' ? ' Confirm this machine and value to resume; no calibration command is sent.'
         : ' Confirm only after checking that the previous change has finished; no calibration command is sent.');
     var messages = { machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
-      wrong_machine: 'Connect the selected DE1 before reviewing recovery.',
+      wrong_machine: 'Reconnect the DE1 that holds the paused change before reviewing recovery.',
       prepared_profile_mismatch: 'A recovery for ' + (r.preparedProfileTitle || 'another profile') + ' is already prepared. Select ' +
         (r.preparedProfileTitle || 'that profile') + ' to finish it; nothing was changed here.' };
     return typeof messages[r.reason] === 'string' ? messages[r.reason] : 'Recovery is not available. Check the machine connection and support code; do not reset saved state.';
+  }
+  function noticeMessage(reason) {
+    var messages = {
+      machine_changed: 'A different DE1 was detected. Calibration follows the connected machine; check the value before changing it.',
+      invalid_machine_identity: 'No current DE1 could be verified. Check its connection, then tap Check again.',
+      no_current_machine: 'No current DE1 could be verified. Check its connection, then tap Check again.',
+      ambiguous_current_machine: 'More than one DE1 is connected. Leave one connected, then tap Check again.',
+      machine_connection_uncertain: 'The DE1 connection is still changing. Wait a moment, then tap Check again.',
+      machine_inventory_invalid: 'The connected machines could not be read safely. Tap Check again.',
+      machine_inventory_unavailable: 'The connected machines could not be read. Check the connection, then tap Check again.',
+      unsupported_machine: 'This machine is not supported. Connect a supported traditional DE1, then tap Check again.'
+    };
+    if (typeof messages[reason] === 'string') return messages[reason];
+    if (String(reason).indexOf('read_failed:') === 0) return 'Cannot read the connected DE1. Check its connection, then tap Check again.';
+    return 'Cannot read the selected DE1. Check its connection, then tap Check again.';
   }
   function model() {
     var s = state(), decisions = s.decisions || [];
@@ -74,27 +94,40 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
       : !s.ready ? 'Connecting to your machine…' : s.unresolvedIntent ? 'Checking the last change…'
       : s.pending ? (manual ? 'Manual ×' + profile.manualValue.toFixed(3) + ' saved — not applied yet' : 'Waiting for the machine to be idle')
       : manual ? 'Manual — keep ×' + profile.manualValue.toFixed(3) : 'Automatic — adjusts after usable shots';
-    var unavailable = cache.error;
+    var known = s.target || null;
+    // Only the panel's own bracketed reading, correlated with a connected inventory machine, is current. The
+    // controller's last bound target is never presented as the detected machine; at most it is labelled as last seen.
+    var detected = cache.machine || null;
+    var lastDetected = !detected && known ? known : null;
+    // This panel's own reading belongs to the machine it read. While that is not the machine the controller has
+    // bound, the value is withheld instead of being presented as the bound machine's calibration.
+    var switched = !!(cache.machine && known && (cache.machine.serial !== known.serial || cache.machine.model !== known.model));
+    var unavailable = switched ? 'machine_changed' : cache.error;
     var value = unavailable ? null : cache.value;
-    var machine = s.machines && s.machines['s:' + pin()];
+    var machine = detected && s.machines ? s.machines['s:' + detected.serial] : null;
     var outside = number(value) && machine && number(machine.expected) ? Math.abs(value - machine.expected) > 0.0015 : false;
     var warnings = fitted && Array.isArray(fitted.fit.warnings) ? fitted.fit.warnings : [];
-    var help = !pin() ? 'Enter your DE1 serial number in the plugin settings first.'
-      : !s.enabled ? 'Turn on Enable calibration changes in the plugin settings to edit values.'
+    var unknown = lastDetected
+      ? 'Last detected DE1: ' + (lastDetected.model ? lastDetected.model + ' · ' : '') + lastDetected.serial +
+        ' is not verified now. Check its connection, then tap Check again.'
+      : 'No current DE1 detected. Connect a supported DE1, then tap Check again.';
+    var help = !s.enabled ? 'Turn on Enable flow calibration in the plugin settings to edit values.'
       : s.held ? 'Check the pause message before changing calibration.'
-      : !s.ready || s.stopped ? 'Wait until the machine is connected and calibration is ready.'
-      : unavailable || !number(value) ? 'Check the machine connection, then tap Check again.'
+      : !s.ready || s.stopped ? (detected ? 'Wait until the detected DE1 is connected and calibration is ready.' : unknown)
+      : unavailable || !number(value) ? (detected ? 'Check the machine connection, then tap Check again.'
+        : !cache.readAt && !cache.error ? 'Checking the machine…' : unknown)
       : !s.canSetMode ? 'Wait for the current change to finish.'
       : 'Auto starts from the value your machine shows now, then uses new shots.' +
         (!manual && remembered !== null ? ' Saved Manual ×' + remembered.toFixed(3) + ' is kept for when you choose it.' : '');
-    var notice = unavailable ? (unavailable === 'target_not_configured' ? 'Enter your DE1 serial number in the plugin settings first.'
-      : unavailable === 'wrong_machine' || unavailable === 'machine_changed' ? 'Connect the DE1 selected in the plugin settings, then tap Check again.'
-      : 'Cannot read the selected DE1. Check its connection, then tap Check again.')
+    var notice = unavailable ? noticeMessage(unavailable)
       : s.held ? pauseMessage(s.held) + (skipped.count
         ? ' Shots are not being evaluated while calibration is paused; ' + skipped.count + ' shot' + (skipped.count === 1 ? ' has' : 's have') + ' been skipped.'
         : ' Shots are not being evaluated while calibration is paused.')
       : outside ? 'The value on your machine was changed outside this plugin.' : '';
     return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, controlsHelp: help, notice: notice,
+      target: detected ? { model: detected.model, serial: detected.serial } : null,
+      lastDetected: lastDetected ? { model: lastDetected.model, serial: lastDetected.serial } : null,
+      targetText: detected ? 'Detected DE1: ' + (detected.model ? detected.model + ' · ' : '') + detected.serial : 'No current DE1 detected',
       recovery: s.recovery || null, recoveryText: recoveryMessage(s.recovery), verificationFailure: s.verificationFailure || null,
       shotsSkipped: skipped,
       profile: profile, context: s.context || null, canRetryRead: s.canRetryRead === true,
@@ -110,38 +143,79 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
   }
   function changed(reason) {
     if (closed) return;
-    if (reason === 'wrong_machine' || reason === 'unsupported_live_multiplier' || String(reason).indexOf('read_failed:/machine/') === 0) {
-      cache = { value: null, readAt: cache.readAt, error: reason }; revision++;
+    // Any failed read invalidates this panel's own claim, including an inventory GET the controller could not complete:
+    // an unread machine is not a current DE1, so the cached identity and value are dropped instead of being re-presented.
+    if (reason === 'wrong_machine' || reason === 'unsupported_live_multiplier' || String(reason).indexOf('read_failed:') === 0 ||
+        ['machine_changed', 'no_current_machine', 'ambiguous_current_machine', 'machine_connection_uncertain',
+          'machine_inventory_invalid', 'machine_inventory_unavailable', 'invalid_machine_identity', 'unsupported_machine'].indexOf(reason) >= 0) {
+      cache = { value: null, readAt: cache.readAt, error: reason, machine: null }; revision++;
     }
     try {
       var m = model();
-      var signature = JSON.stringify([m.value, m.error, m.mode, m.lastTarget, m.lastApplied, m.profile, m.canSetMode, m.shotsSkipped]);
+      var signature = JSON.stringify([m.value, m.error, m.mode, m.lastTarget, m.lastApplied, m.profile, m.canSetMode, m.shotsSkipped, m.targetText]);
       if (signature === pushed) return;
       pushed = signature; host.emit('changed', { what: 'skin' });
     } catch (error) { /* A missing display/push capability must never stop calibration. */ }
   }
   function observe(info, value, readAt) {
-    if (closed || !matches(info) || !number(value)) return;
-    cache = { value: value, readAt: readAt || new Date().toISOString(), error: null };
+    if (closed || !number(value)) return;
+    var seen;
+    try { seen = identity(info); } catch (error) { return; }
+    // A fresh reading always replaces the cache, but an observed switch first drops the old reading so an older
+    // in-flight completion can never publish another machine's value.
+    if (cache.machine && cache.machine.serial !== seen.serial) { cache = { value: null, readAt: cache.readAt, error: null, machine: null }; revision++; }
+    cache = { value: value, readAt: readAt || new Date().toISOString(), error: null, machine: seen };
     revision++; changed();
+  }
+  // The host's selected machine info is cached/effective, so it proves nothing about a connected machine by itself.
+  // The inventory is the only current evidence; it is read-only correlation and never selects or names a machine.
+  async function inventory() {
+    var list = await read('/devices');
+    if (!Array.isArray(list)) throw new Error('machine_inventory_unavailable');
+    var entries = list.filter(function (entry) { return entry && entry.type === 'machine'; });
+    entries.forEach(function (entry) {
+      if (typeof entry.id !== 'string' || !entry.id || typeof entry.available !== 'boolean' ||
+          ['discovered', 'connecting', 'connected', 'disconnecting', 'disconnected'].indexOf(entry.state) < 0) throw new Error('machine_inventory_invalid');
+    });
+    var changing = entries.filter(function (entry) { return entry.state === 'connecting' || entry.state === 'disconnecting'; });
+    if (changing.length) throw new Error('machine_connection_uncertain');
+    var usable = entries.filter(function (entry) { return entry.state === 'connected' && entry.available === true; });
+    if (!usable.length) throw new Error('no_current_machine');
+    if (usable.length > 1) throw new Error('ambiguous_current_machine');
+    // The inventory id names a transport, never the machine, so it is only the correlation token for one bracket.
+    return usable[0].id;
+  }
+  // Read-only correlation: the panel tells the controller what its own observation saw. It never binds anything
+  // here, and a controller that cannot observe ignores it.
+  async function tell(observation) {
+    if (!report) return;
+    try { await report(observation); } catch (error) { /* the panel never fails or blocks on a controller answer */ }
   }
   function refresh() {
     if (closed) return Promise.resolve(model());
     if (inflight) return inflight;
     var token = revision;
     inflight = (async function () {
-      if (!pin()) throw new Error('target_not_configured');
-      var before = await read('/machine/info');
-      if (!matches(before)) throw new Error('wrong_machine');
+      // Same source and bracket as the controller, plus the inventory evidence a cached identity lacks: this is the
+      // read-only display, and it never selects, confirms or writes a machine.
+      var before = identity(await read('/machine/info'));
+      var device = await inventory();
       var calibration = await read('/machine/calibration');
       var readAt = new Date().toISOString();
-      var after = await read('/machine/info');
-      if (!matches(after) || before.model !== after.model || String(before.serialNumber) !== String(after.serialNumber)) throw new Error('machine_changed');
+      var after = identity(await read('/machine/info'));
+      if (before.model !== after.model || before.serial !== after.serial) throw new Error('machine_changed');
+      // A current-machine claim is only as good as this panel's own bracket: the same single connected machine must still
+      // be the only usable one, or the reading is discarded before it is displayed or reported as current.
+      if (await inventory() !== device) throw new Error('machine_changed');
       if (!number(calibration.flowMultiplier)) throw new Error('invalid_reading');
-      if (!closed && token === revision) observe(after, calibration.flowMultiplier, readAt);
-    })().catch(function (error) {
+      if (!closed && token === revision) observe({ model: after.model, serialNumber: after.serial }, calibration.flowMultiplier, readAt);
+      await tell({ machine: { model: after.model, serial: after.serial } });
+    })().catch(async function (error) {
+      // A cached identity is not evidence: an unreadable or replaced machine is reported, never shown as current.
+      var reason = String(error.message || error);
+      await tell({ error: reason });
       if (!closed && token === revision) {
-        cache = { value: null, readAt: cache.readAt, error: String(error.message || error) };
+        cache = { value: null, readAt: cache.readAt, error: reason, machine: null };
         revision++; changed();
       }
     }).then(function () { return model(); }).finally(function () { inflight = null; });
@@ -184,12 +258,12 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
         'form{margin:12px 0}label{display:block;font-size:15px;margin-bottom:8px}.controls{display:grid;grid-template-columns:64px minmax(75px,1fr) minmax(100px,1.4fr);gap:8px}input{min-width:0;width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);padding:8px;font:18px Inter,system-ui,sans-serif}button:disabled,input:disabled{opacity:.55;cursor:default}#action-message:empty{display:none}#action-message{margin-top:8px}#recovery-panel{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px}#recovery-confirm{width:auto;margin-right:8px}#recovery-panel[hidden]{display:none}' +
         '#message{margin-top:8px}#message:empty{display:none}details{margin-top:8px}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-size:16px}summary::before{content:"›";font-size:22px;margin-right:8px}details[open]>summary::before{transform:rotate(90deg)}footer{margin-top:12px}nav{display:flex;gap:12px;margin-top:14px;position:sticky;bottom:0;background:var(--bg);padding-top:8px}button{flex:1;min-height:48px;padding:10px;border:0;border-radius:12px;background:var(--button);color:var(--fg);font:600 17px Inter,system-ui,sans-serif;cursor:pointer}button:focus-visible{outline:3px solid currentColor;outline-offset:3px}</style></head><body>' +
         '<section class="card" id="card" aria-labelledby="heading"><h1 id="heading">Flow calibration</h1><p class="muted">Flow multiplier on your machine</p><p class="muted" id="profile-title"></p>' +
-        '<div class="value" id="value">—</div><p class="muted" id="read-time">Checking your machine…</p><p id="mode" role="status" aria-live="polite"></p>' +
+        '<div class="value" id="value">—</div><p class="muted" id="target-machine">No current DE1 detected</p><p class="muted" id="read-time">Checking your machine…</p><p id="mode" role="status" aria-live="polite"></p>' +
         '<form id="override-form"><label for="manual-value">Manual value (0.350–2.000)</label><div class="controls"><button type="button" id="use-auto">Auto</button><input id="manual-value" type="text" inputmode="decimal" autocomplete="off" maxlength="8" aria-label="Manual value, 0.350 to 2.000"><button type="submit" id="set-manual">Use manual</button></div></form>' +
         '<p class="muted" id="control-help">Auto starts from the value your machine shows now, then uses new shots.</p><p class="muted" id="action-message" role="status" aria-live="polite"></p>' +
         '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> <span id="recovery-confirm-text">I checked this machine and value, and the previous change has finished.</span></label><button type="button" id="recover" disabled>Keep current value</button></section>' +
         '<details id="fit-details"><summary>More details</summary><dl><div><dt>Verification checks</dt><dd id="verification">—</dd></div><div><dt>Last suggested value</dt><dd id="target">—</dd></div><div><dt>Last value set</dt><dd id="applied">—</dd></div><div><dt>Shot data used</dt><dd id="coverage">—</dd></div><div><dt>Shot</dt><dd id="shot">—</dd></div><div><dt>Data notes</dt><dd id="warnings">—</dd></div><div><dt>Last update</dt><dd id="result">—</dd></div><div><dt>Support code</dt><dd id="support-code">—</dd></div></dl>' +
-        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. Manual values follow profile names, even after recipe edits. Profiles with the same name share a value; renamed profiles need a new choice.</footer></details>' +
+        '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. The plugin uses the DE1 that is connected when it reads the machine; there is no serial number to enter. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. Manual values follow profile names, even after recipe edits. Profiles with the same name share a value; renamed profiles need a new choice.</footer></details>' +
         '<p class="muted" id="message"></p>' +
         '<nav><button type="button" id="refresh">Check again</button><button type="button" id="close">Close</button></nav></section>' +
         '<script>(' + pageClient.toString() + ')(' + scriptJson(model()) + ',' + scriptJson(returnTo) + ');</script></body></html>' };
@@ -197,6 +271,9 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
   function pageClient(initial, returnTo) {
     var stopped = false, busy = false, controller = null, interval = null, changing = false, dirty = false, edit = null, latest = null, mustRefresh = false, recoveryConsent = null;
     function text(id, value) { var el = document.getElementById(id); if (el.textContent !== value) el.textContent = value; }
+    // The copy of the identity a draft was typed against. The controller can decline this panel's own observation
+    // during its cooldown and keep the original context, so the draft is bound to the machine, not just to the context.
+    function detectedKey(m) { return m && m.target ? m.target.model + '\u0000' + m.target.serial : null; }
     function multiplier(n) { return typeof n === 'number' && isFinite(n) && n > 0 ? '×' + n.toFixed(3) : '—'; }
     function post(message) { if (window.parent !== window) window.parent.postMessage(message, '*'); }
     function size() { if (stopped) return; var card = document.getElementById('card'), box = card.getBoundingClientRect(); post({ type: 'streamline:size', width: Math.ceil(box.width), height: Math.ceil(card.scrollHeight || box.height) }); }
@@ -233,13 +310,15 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
           : 'Keep ' + multiplier(next.value) + ' in ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') : 'Keep current value');
       text('verification', m.verificationFailure && Array.isArray(m.verificationFailure.reasons) ? m.verificationFailure.reasons.join(', ') : '—');
       text('profile-title', m.profile ? 'Profile: ' + m.profile.title : 'No profile available yet');
-      if (dirty && edit && m.profile && (edit.profileKey !== m.profile.key || edit.context !== m.context)) {
+      if (dirty && edit && (detectedKey(m) === null || edit.machine !== detectedKey(m) ||
+          (m.profile && (edit.profileKey !== m.profile.key || edit.context !== m.context)))) {
         mustRefresh = true; text('action-message', 'This page is out of date. Tap Check again before saving.');
       }
       if (!dirty) document.getElementById('manual-value').value = typeof (m.profile && m.profile.manualValue) === 'number' ? m.profile.manualValue.toFixed(3)
         : typeof (m.profile && m.profile.rememberedManual) === 'number' ? m.profile.rememberedManual.toFixed(3)
         : typeof m.value === 'number' ? m.value.toFixed(3) : '';
       text('control-help', m.controlsHelp || 'Auto starts from the value your machine shows now, then uses new shots.');
+      text('target-machine', m.targetText || 'No current DE1 detected');
       buttons();
       text('value', multiplier(m.value));
       text('read-time', m.error ? 'Cannot read the machine' : m.readAt ? 'Checked at ' + new Date(m.readAt).toLocaleTimeString() : 'No value read yet');
@@ -263,7 +342,18 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
         if (!response.ok) throw new Error('unavailable');
         var next = await response.json(); if (!stopped) paint(next);
       } catch (error) {
-        if (!stopped) { mustRefresh = true; buttons(); text('value', '—'); text('read-time', 'Cannot read the machine'); text('message', 'Check the machine connection, then tap Check again.'); text('action-message', 'Tap Check again before changing a value.'); size(); }
+        if (!stopped) {
+          // A failed refresh invalidates the model this page was acting on: the machine it last showed may no longer be
+          // connected, so at most it is labelled as last seen, and every control waits for Check again.
+          var stale = latest && latest.lastDetected ? latest.lastDetected : latest && latest.target ? latest.target : null;
+          latest = null; recoveryConsent = null; mustRefresh = true;
+          document.getElementById('recovery-confirm').checked = false; document.getElementById('recovery-confirm').disabled = true;
+          document.getElementById('recovery-panel').hidden = true;
+          buttons();
+          text('target-machine', stale ? 'Last detected DE1: ' + (stale.model ? stale.model + ' · ' : '') + stale.serial + ' is not verified now'
+            : 'No current DE1 detected');
+          text('value', '—'); text('read-time', 'Cannot read the machine'); text('message', 'Check the machine connection, then tap Check again.'); text('action-message', 'Tap Check again before changing a value.'); size();
+        }
       } finally { clearTimeout(timeout); busy = false; controller = null; if (!stopped) buttons(); }
     }
     async function checkAgain() {
@@ -348,7 +438,7 @@ function createFlowCalibrationUI(host, read, state, pin, models) {
     function cleanup() { if (stopped) return; stopped = true; clearInterval(interval); if (controller) controller.abort(); window.removeEventListener('resize', size); document.removeEventListener('visibilitychange', visible); document.getElementById('fit-details').removeEventListener('toggle', size); }
     function visible() { if (!document.hidden) refresh(); }
     document.getElementById('manual-value').addEventListener('input', function () {
-      if (!dirty && latest && latest.profile) edit = { profileKey: latest.profile.key, context: latest.context };
+      if (!dirty && latest && latest.profile) edit = { profileKey: latest.profile.key, context: latest.context, machine: detectedKey(latest) };
       dirty = true;
     });
     document.getElementById('override-form').addEventListener('submit', function (event) { event.preventDefault(); return changeMode('manual'); });

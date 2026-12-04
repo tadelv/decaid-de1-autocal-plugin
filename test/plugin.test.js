@@ -22,8 +22,8 @@ function instrumented(source) {
   const patched = source
     .replace("function createPlugin(host) {\n  'use strict';", "function createPlugin(host) {\n  'use strict';\n  var __seam = host.__seam || {};")
     .replace('  async function check(s, token, p) {', '  async function check(s, token, p) {\n    if (__seam.check) await __seam.check(s, token, p);')
-    .replace('    var s = await snapshot();\n    if (!await check(s, token, { key: activeKey, serial: expectedSerial })) return;',
-      '    var s = await snapshot();\n    if (!await check(s, token, { key: activeKey, serial: expectedSerial })) return;\n    if (__seam.afterActivateCheck) await __seam.afterActivateCheck();')
+    .replace('    var s = await snapshot();\n    if (!await check(s, token, { key: activeKey, serial: s.serial })) return;',
+      '    var s = await snapshot();\n    if (!await check(s, token, { key: activeKey, serial: s.serial })) return;\n    if (__seam.afterActivateCheck) await __seam.afterActivateCheck();')
     .replace('    id: ID, version: VERSION,', '    id: ID, version: VERSION,\n    __internals: function () { return { activate: activate, apply: apply, serialized: serialized, pending: function () { return pending; }, generation: function () { return generation; } }; },');
   assert.match(patched, /__seam\.check/); assert.match(patched, /afterActivateCheck/); assert.match(patched, /__internals/);
   return patched;
@@ -83,7 +83,7 @@ function harness(options = {}) {
   const calls = [], writes = [], posts = [];
   let plugin, stored = options.saved, acknowledged = options.saved;
   const h = { current: 1.13, state: 'idle', workflow: { profile: structuredClone(profile) },
-    machine: { model: 'DE1Pro', serialNumber: serial }, shots: options.shots || [shot()],
+    machine: { model: 'DE1Pro', serialNumber: serial }, connection: 'connected', devices: null, shots: options.shots || [shot()],
     history: [{ timestamp: '2026-11-26T12:00:00.000000' }], calls, writes, posts,
     failStorage: false, failStorageAt: null, storageAttempts: 0, holdAckAt: null, holdAckWhere: null, heldAck: null, failPost: false, wrongReadback: false, hook: null, ackHook: null, response: null,
     status: () => JSON.parse(plugin.__httpRequestHandler({ endpoint: 'status' }).body),
@@ -94,7 +94,7 @@ function harness(options = {}) {
       const s = h.status();
       return await plugin.__httpRequestHandler({ endpoint: 'mode', method: 'POST', body: { mode, value, profileKey: s.profile?.key, context: s.context, ...extra } });
     },
-    async start(settings = { Enabled: true, ExpectedSerial: serial }) {
+    async start(settings = { Enabled: true }) {
       plugin.onLoad(settings);
       if (options.failRead) return;
       await plugin.onEvent({ name: 'storageRead', payload: { key: 'calibration-v2', value: stored } });
@@ -149,6 +149,9 @@ function harness(options = {}) {
       if (h.response) { const answer = await h.response(u, init, h); if (answer) return answer; }
       let body;
       if (u.pathname === '/api/v1/machine/info') body = h.machine;
+      else if (u.pathname === '/api/v1/devices') body = h.devices || [{
+        name: 'DE1 machine', id: 'usb-' + h.machine.serialNumber, type: 'machine',
+        state: h.connection, available: h.connection !== 'disconnected' }];
       else if (u.pathname === '/api/v1/workflow') body = h.workflow;
       else if (u.pathname === '/api/v1/machine/state') body = { state: { state: h.state } };
       else if (u.pathname === '/api/v1/machine/calibration') {
@@ -190,7 +193,7 @@ test('a temporary machine/info startup failure retries and becomes ready without
   } finally { h.plugin.onUnload(); }
 });
 
-test('temporarily empty machine/info is retried, but a positively different machine is never accepted', async () => {
+test('temporarily empty machine/info is retried without blocking or writing calibration', async () => {
   const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
   let missing = true;
   h.response = u => {
@@ -203,17 +206,11 @@ test('temporarily empty machine/info is retried, but a positively different mach
     await new Promise(resolve => setImmediate(resolve));
     for (let i = 0; i < 5 && timers.size; i++) await timers.next();
     await start;
+    assert.equal(missing, false);
     assert.equal(h.status().ready, true);
     assert.equal(h.status().held, null);
     assert.equal(h.posts.length, 0);
   } finally { h.plugin.onUnload(); }
-  const other = harness(); other.machine.serialNumber = 'another-de1';
-  try {
-    await other.start();
-    assert.equal(other.status().held, 'wrong_machine');
-    assert.equal(other.posts.length, 0);
-    assert.equal(other.calls.filter(c => c.url?.endsWith('/machine/info')).length, 1);
-  } finally { other.plugin.onUnload(); }
 });
 
 test('unresponsive reads have a deadline and bounded attempts instead of blocking startup forever', async () => {
@@ -530,7 +527,7 @@ for (const setup of ['busy', 'profile-changed']) test(`Check again can resume af
 
 // Request accounting for the controller's own work: the four snapshot endpoints are what an activation or an
 // application evaluates. A caller's profile read, a history fence and shot inspection are not part of that count.
-const snapshotPaths = ['/machine/info', '/workflow', '/machine/state', '/machine/calibration'];
+const snapshotPaths = ['/devices', '/machine/info', '/workflow', '/machine/state', '/machine/calibration', '/machine/info', '/devices'];
 function reads(h, from) {
   return h.calls.slice(from).filter(c => c.url && c.method !== 'POST' && !new URL(c.url).pathname.endsWith('/shots'))
     .map(c => new URL(c.url).pathname.replace('/api/v1', ''));
@@ -1495,9 +1492,9 @@ test('recovery never accepts an unreviewed request or a read-only request as con
   assert.deepEqual(h.stored(), before); assert.equal(h.posts.length, 0);
 });
 
-test('the original plugin upgrade is serial-pinned, disabled by default, and read-only status has no effects', async () => {
+test('the original plugin upgrade is not serial-pinned, is disabled by default, and read-only status has no effects', async () => {
   assert.equal(payload.manifest.settings.Enabled.default, false);
-  assert.equal(payload.manifest.settings.ExpectedSerial.default, '');
+  assert.equal(payload.manifest.settings.ExpectedSerial, undefined);
   assert.equal(payload.manifest.id, 'auto-flow-cal.reaplugin');
   const h = harness(); await h.start({}); await h.store();
   const before = h.calls.length;
@@ -1522,11 +1519,13 @@ test('legacy storage events are ignored: no settings migration or legacy-state o
   assert.deepEqual(h.stored().machines['s:' + serial].overrides, {});
 });
 
-test('old enabled settings without the new serial pin cannot cause calibration changes', async () => {
+test('deprecated settings without a serial value adopt the detected machine without a command', async () => {
   const h = harness();
   await h.start({ Enabled: true, Damping: .5, DryRun: false });
-  assert.equal(h.status().held, 'expected_serial_required');
-  assert.equal(h.writes.length, 0); assert.equal(h.posts.length, 0);
+  assert.equal(h.status().held, null);
+  assert.equal(h.status().ready, true);
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial });
+  assert.equal(h.writes.length, 1); assert.equal(h.posts.length, 0);
 });
 
 test('one usable new shot applies its full estimate once, uncapped, with verified read-back', async () => {
@@ -1632,13 +1631,12 @@ test('workflow changes invalidate in-flight analysis and cannot apply it to the 
   assert.equal(h.posts.length, 0);
 });
 
-test('wrong live serial/model, missing pin, unsafe enable and corrupt storage fail closed', async () => {
-  for (const change of [h => { h.machine.serialNumber = 'different'; }, h => { h.machine.model = 'Bengle'; },
-    h => { h.state = 'espresso'; }, h => { h.current = 2.1; }]) {
+test('unsupported models, unsafe enable and corrupt storage fail closed', async () => {
+  for (const [change, reason] of [[h => { h.machine.model = 'Bengle'; }, 'unsupported_machine'],
+    [h => { h.state = 'espresso'; }, 'enable_only_while_idle'], [h => { h.current = 2.1; }, 'unsupported_live_multiplier']]) {
     const h = harness(); change(h); await h.start(); await h.store();
-    assert.ok(h.status().held); assert.equal(h.posts.length, 0);
+    assert.equal(h.status().held, reason); assert.equal(h.posts.length, 0); assert.equal(h.status().ready, false);
   }
-  const missing = harness(); await missing.start({ Enabled: true }); assert.equal(missing.status().held, 'expected_serial_required');
   const corrupt = harness({ saved: { version: 1, machines: {} } }); await corrupt.start();
   assert.equal(corrupt.status().held, 'invalid_saved_state');
 });
@@ -1697,9 +1695,11 @@ test('latest busy target replaces older pending work, without a staircase', asyn
   assert.deepEqual(h.posts.map(p => p.flowMultiplier), [1.7]);
 });
 
-test('same serial with a changed live model cannot receive a calibration command', async () => {
+test('a changed live model on the same serial is a new target, never a silent write', async () => {
   const h = harness(); await h.start(); h.machine.model = 'DE1Plus'; await h.store();
-  assert.equal(h.posts.length, 0); assert.equal(h.status().held, 'wrong_machine');
+  assert.equal(h.posts.length, 0); assert.equal(h.status().held, null);
+  assert.deepEqual(h.status().target, { model: 'DE1Plus', serial });
+  assert.ok(h.status().decisions.some(d => d.reason === 'target_changed'));
 });
 
 test('per-shot dose/grind metadata does not create another extraction program or another write token', async () => {
@@ -1979,10 +1979,12 @@ test('an Auto start that changes while the write is acknowledged fails clearly a
   const busy = await raced(h => { h.state = 'espresso'; });
   assert.equal(busy.response.status, 409); assert.deepEqual(busy.body, { error: 'machine_busy' });
   assert.equal(busy.h.posts.length, busy.posts);
-  // A different machine answering mid-write fails closed through the usual hold.
+  // A different machine answering mid-write is never reported as a started profile; the automatic switch takes over.
   const wrong = await raced(h => { h.machine = { model: 'DE1Pro', serialNumber: 'other-de1' }; });
-  assert.equal(wrong.response.status, 503); assert.equal(wrong.body.error, 'wrong_machine'); assert.equal(wrong.body.saved, undefined);
-  assert.equal(wrong.h.status().held, 'wrong_machine'); assert.equal(wrong.h.posts.length, wrong.posts);
+  assert.equal(wrong.response.status, 409); assert.deepEqual(wrong.body, { error: 'stale_context' });
+  assert.equal(wrong.h.posts.length, wrong.posts);
+  assert.equal(wrong.h.status().held, null);
+  assert.deepEqual(wrong.h.status().target, { model: 'DE1Pro', serial: 'other-de1' });
   // An unloaded plugin never reports a start either.
   const stopped = await raced(h => h.plugin.onUnload());
   assert.equal(stopped.response.status, 409); assert.equal(stopped.body.saved, undefined);
@@ -2173,7 +2175,7 @@ test('a busy or already-satisfied activation still re-reads before deciding and 
   assert.equal(h.status().decisions[0].reason, 'deferred_busy');
   h.state = 'idle';
   mark = h.calls.length; await h.event('stateUpdate', {});
-  assert.equal(reads(h, mark).length, 4); // the equal target needs no command after the deferral either
+  assert.equal(reads(h, mark).length, 7); // the equal target needs no command after the deferral either
   assert.equal(h.posts.length, posted); assert.equal(h.status().pending, null);
 });
 
@@ -2211,18 +2213,18 @@ test('the fresh fallback observes value, profile and machine drift that a single
     return { h, reads: reads(h, mark), posted, before };
   }
   const value = await switched('/machine/calibration', h => { h.current = 1.5; });
-  assert.equal(value.reads.length, 8); assert.equal(value.h.posts.length, value.posted);
+  assert.equal(value.reads.length, 14); assert.equal(value.h.posts.length, value.posted);
   assert.equal(value.h.status().held, 'external_change_detected');
   assert.equal(value.h.stored().machines['s:' + serial].expected, 2, 'the changed reading is never written back');
   assert.equal(JSON.stringify(value.h.stored().machines), JSON.stringify(JSON.parse(value.before).machines));
   const switchedProfile = await switched('/workflow', h => { h.workflow = { profile: { ...profile, title: 'Changed' } }; });
-  assert.equal(switchedProfile.reads.length, 8); assert.equal(switchedProfile.h.posts.length, switchedProfile.posted);
+  assert.equal(switchedProfile.reads.length, 14); assert.equal(switchedProfile.h.posts.length, switchedProfile.posted);
   assert.equal(switchedProfile.h.status().pending, null); assert.equal(switchedProfile.h.status().held, null);
   assert.equal(switchedProfile.h.status().decisions[0].reason, 'stale_context');
   assert.equal(JSON.stringify(switchedProfile.h.stored()), switchedProfile.before);
   const machine = await switched('/machine/info', h => { h.machine.model = 'DE1Plus'; });
-  assert.deepEqual(machine.reads, [...snapshotPaths, '/machine/info'], 'the changed model is rejected on the re-read');
-  assert.equal(machine.h.posts.length, machine.posted); assert.equal(machine.h.status().held, 'wrong_machine');
+  assert.deepEqual(machine.reads, snapshotPaths, 'the changed identity is rejected by the closing read of the observation');
+  assert.equal(machine.h.posts.length, machine.posted); assert.equal(machine.h.status().held, 'machine_changed');
   assert.equal(JSON.stringify(machine.h.stored()), machine.before);
 });
 
@@ -2234,13 +2236,13 @@ test('learning keeps its own fresh reads and the exact 0.010 deadband boundary',
   at.current = (fitted - 10) / 1000; await at.start();
   let mark = at.calls.length; await at.store();
   assert.deepEqual(at.status().decisions.find(d => d.reason === 'new_target').fit, fit);
-  assert.equal(reads(at, mark).length, 12); assert.equal(at.posts.length, 1);
+  assert.equal(reads(at, mark).length, 21); assert.equal(at.posts.length, 1);
   assert.equal(at.posts[0].flowMultiplier, fitted / 1000); assert.equal(at.status().decisions[0].reason, 'applied_verified');
   // 0.009 away keeps the machine as it is after a single read.
   const below = harness({ shots: [structuredClone(input)] });
   below.current = (fitted - 9) / 1000; await below.start();
   mark = below.calls.length; await below.store();
-  assert.equal(reads(below, mark).length, 4); assert.equal(below.posts.length, 0);
+  assert.equal(reads(below, mark).length, 7); assert.equal(below.posts.length, 0);
   assert.equal(below.status().decisions[0].reason, 'no_write_needed');
   assert.equal(below.status().decisions[0].current, (fitted - 9) / 1000);
 });
@@ -2249,13 +2251,13 @@ test('deferred retries read fresh: four reads while still busy, twelve when they
   const busy = harness(); await busy.start(); busy.state = 'espresso'; await busy.store();
   assert.equal(busy.posts.length, 0); assert.ok(busy.status().pending);
   let mark = busy.calls.length; await busy.event('stateUpdate', {});
-  assert.equal(reads(busy, mark).length, 4); assert.equal(busy.posts.length, 0);
+  assert.equal(reads(busy, mark).length, 7); assert.equal(busy.posts.length, 0);
   mark = busy.calls.length; await busy.event('stateUpdate', {}); // throttled duplicate
   assert.equal(reads(busy, mark).length, 0);
   const h = harness(); await h.start(); h.state = 'espresso'; await h.store();
   h.state = 'idle';
   mark = h.calls.length; await h.event('stateUpdate', {});
-  assert.equal(reads(h, mark).length, 12); assert.deepEqual(h.posts.map(p => p.flowMultiplier), [1.45]);
+  assert.equal(reads(h, mark).length, 21); assert.deepEqual(h.posts.map(p => p.flowMultiplier), [1.45]);
   mark = h.calls.length;
   await h.event('stateUpdate', {}); await h.event('workflowUpdated', h.workflow);
   assert.equal(h.posts.length, 1); assert.deepEqual(reads(h, mark), ['/workflow'], 'only the event\'s own read');
@@ -2329,7 +2331,7 @@ test('an activation that loses the authorization slot installs nothing and leave
   assert.equal(h.posts.length, 1); // only the learning write that preceded the window
   // The authorization that was kept is the one that eventually writes: once, to its own target.
   h.state = 'idle'; const mark = h.calls.length; await h.event('stateUpdate', {});
-  assert.equal(reads(h, mark).length, 12); assert.equal(h.posts.length, 2);
+  assert.equal(reads(h, mark).length, 21); assert.equal(h.posts.length, 2);
   assert.equal(h.posts.at(-1).flowMultiplier, Math.round(newer.target * 1000) / 1000);
   assert.equal(h.status().pending, null);
 });
@@ -2379,7 +2381,7 @@ test('a profile left and re-entered while a continuation awaits its check never 
   const mark = h.calls.length; await h.event('stateUpdate', {});
   // One write, the returning plan's 2.000: a revived older plan would carry a dead token and grant nothing here.
   assert.deepEqual(h.posts.slice(posted).map(p => p.flowMultiplier), [2]);
-  assert.equal(reads(h, mark).length, 12); assert.equal(h.status().pending, null);
+  assert.equal(reads(h, mark).length, 21); assert.equal(h.status().pending, null);
 });
 
 test('an activation unloaded after its awaited check installs no authorization and sends nothing', { timeout: 15000 }, async () => {
@@ -2403,7 +2405,7 @@ test('both deferred retry callers keep the pinned 500ms throttle and their own f
   const h = harness({ clock }); await h.start(); h.state = 'espresso'; await h.store();
   assert.ok(h.status().pending);
   let mark = h.calls.length; await h.event('stateUpdate', {});
-  assert.equal(reads(h, mark).length, 4); // one fresh snapshot, still busy: nothing to send
+  assert.equal(reads(h, mark).length, 7); // one fresh snapshot, still busy: nothing to send
   clock.tick(499);
   mark = h.calls.length; await h.event('stateUpdate', {});
   assert.equal(reads(h, mark).length, 0, 'below the boundary the duplicate is throttled');
@@ -2418,7 +2420,7 @@ test('both deferred retry callers keep the pinned 500ms throttle and their own f
   // At the boundary again, now idle: its own three snapshots, one command.
   h.state = 'idle'; clock.tick(1);
   mark = h.calls.length; await h.event('stateUpdate', {});
-  assert.equal(reads(h, mark).length, 12); assert.equal(h.posts.length, 1);
+  assert.equal(reads(h, mark).length, 21); assert.equal(h.posts.length, 1);
 });
 
 test('neither retry caller trusts a serialized predecessor value as its reading', { timeout: 15000 }, async () => {
@@ -2437,7 +2439,7 @@ test('neither retry caller trusts a serialized predecessor value as its reading'
     return { h, internals, p, mark, written };
   }
   const state = await retried(h => h.event('stateUpdate', {}));
-  assert.equal(reads(state.h, state.mark).length, 4, 'the retry reads the machine instead of using the decoy');
+  assert.equal(reads(state.h, state.mark).length, 7, 'the retry reads the machine instead of using the decoy');
   assert.equal(state.h.writes.length, state.written, 'nothing is staged from the decoy');
   assert.equal(state.h.status().decisions[0].reason, 'deferred_busy');
   assert.equal(state.internals.pending(), state.p, 'the authorization is neither consumed nor replaced');
@@ -3835,5 +3837,462 @@ test('a workflow read that moves to another profile during a cross-profile reloa
     assert.equal(h.posts.length, posted, 'ISSUE8_ZERO_RECOVERY_POSTS: a concurrent workflow read');
     assert.ok(h.status().unresolvedIntent);
     assert.notEqual(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+// #3 automatic current-DE1 discovery. The operator reversed the issue's earlier
+// confirmation policy: a detected machine is bound and a switch is adopted without a
+// prompt. Only the separate uncertain-write recovery keeps its explicit confirmation.
+const secondSerial = 'second-de1';
+function machineEntry(id, extra = {}) {
+  return { name: 'DE1 machine', id: 'usb-' + id, type: 'machine', state: 'connected', available: true, ...extra };
+}
+
+test('the connected DE1 is detected without a typed serial and arming sends no calibration command', async () => {
+  const h = harness();
+  await h.start({ Enabled: true });
+  const s = h.status();
+  assert.deepEqual(s.target, { model: 'DE1Pro', serial });
+  assert.equal(s.expectedSerial, undefined, 'the removed typed pin is not part of the status contract');
+  assert.equal(s.ready, true); assert.equal(s.held, null);
+  assert.equal(h.posts.length, 0);
+  const record = h.stored().machines['s:' + serial];
+  assert.equal(record.baseline, 1.13); assert.equal(record.expected, 1.13, 'detection adopts its own live value only');
+  h.plugin.onUnload();
+});
+
+test('a deprecated ExpectedSerial value neither blocks nor authorizes the detected machine', async () => {
+  for (const value of ['', 'other-de1', serial]) {
+    const h = harness(); await h.start({ Enabled: true, ExpectedSerial: value });
+    assert.equal(h.status().ready, true, value);
+    assert.deepEqual(h.status().target, { model: 'DE1Pro', serial }, value);
+    assert.equal(h.posts.length, 0, value);
+    h.plugin.onUnload();
+  }
+  const second = harness(); second.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+  await second.start({ Enabled: true, ExpectedSerial: serial });
+  assert.deepEqual(second.status().target, { model: 'DE1Pro', serial: secondSerial });
+  assert.equal(second.stored().machines['s:' + serial], undefined, 'the saved setting never binds a target');
+  second.plugin.onUnload();
+});
+
+test('absent, invalid, zero or unsupported identity leaves calibration inactive with no command', async () => {
+  for (const [label, machine, reason] of [
+    ['missing fields', {}, 'read_failed:/machine/info'],
+    ['missing serial', { model: 'DE1Pro' }, 'read_failed:/machine/info'],
+    ['missing model', { serialNumber: serial }, 'read_failed:/machine/info'],
+    ['zero serial', { model: 'DE1Pro', serialNumber: '0' }, 'invalid_machine_identity'],
+    ['non-string serial', { model: 'DE1Pro', serialNumber: 12 }, 'read_failed:/machine/info'],
+    ['unsupported model', { model: 'Bengle', serialNumber: serial }, 'unsupported_machine'],
+  ]) {
+    const h = harness(); h.machine = machine;
+    await h.start();
+    assert.equal(h.status().held, reason, label);
+    assert.equal(h.status().ready, false, label);
+    assert.equal(h.status().target, null, label);
+    assert.equal(h.writes.length, 0, label);
+    await h.store();
+    assert.equal(h.posts.length, 0, label);
+  }
+});
+
+test('historical shot identity is never a fallback binding source', async () => {
+  const h = harness({ shots: [shot()] });
+  h.machine = {};
+  await h.start(); await h.store();
+  assert.equal(h.status().held, 'read_failed:/machine/info');
+  assert.equal(h.status().target, null);
+  assert.equal(h.posts.length, 0);
+  assert.equal(h.writes.length, 0, 'no ledger record is created for an unidentified machine');
+});
+
+test('the machine inventory must show exactly one connected, available machine', async () => {
+  for (const [label, devices, reason] of [
+    ['no machine entry', [{ name: 'Scale', id: 'scale-1', type: 'scale', state: 'connected', available: true }], 'no_current_machine'],
+    ['disconnected machine', [machineEntry(serial, { state: 'disconnected', available: false })], 'no_current_machine'],
+    ['discovered but not connected', [machineEntry(serial, { state: 'discovered' })], 'no_current_machine'],
+    ['connected but unavailable', [machineEntry(serial, { available: false })], 'no_current_machine'],
+    ['two connected machines', [machineEntry(serial), machineEntry(secondSerial)], 'ambiguous_current_machine'],
+    ['connecting selection', [machineEntry(serial, { state: 'connecting' })], 'machine_connection_uncertain'],
+    ['disconnecting selection', [machineEntry(serial), machineEntry(secondSerial, { state: 'disconnecting' })], 'machine_connection_uncertain'],
+    ['malformed entry', [{ type: 'machine', state: 'connected', available: true }], 'machine_inventory_invalid'],
+    ['unknown state', [machineEntry(serial, { state: 'sideways' })], 'machine_inventory_invalid'],
+  ]) {
+    const h = harness(); h.devices = devices;
+    await h.start(); await h.store();
+    assert.equal(h.status().held, reason, label);
+    assert.equal(h.status().ready, false, label);
+    assert.equal(h.status().target, null, label);
+    assert.equal(h.posts.length, 0, label);
+  }
+});
+
+test('an identity change inside one observation is discarded instead of binding either machine', async () => {
+  const h = harness(); await h.start();
+  let reads = 0;
+  h.hook = u => { if (u.pathname.endsWith('/machine/info') && ++reads === 2) h.machine = { model: 'DE1Pro', serialNumber: secondSerial }; };
+  await h.store();
+  assert.equal(h.status().held, 'machine_changed');
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial }, 'neither identity is trusted from an inconsistent read');
+  assert.equal(h.posts.length, 0);
+  assert.equal(h.stored().machines['s:' + secondSerial], undefined);
+});
+
+test('an observed switch rebinds automatically to the new DE1 with its own baseline and no command', async () => {
+  const h = harness(); await h.start();
+  const before = h.status().context, posted = h.posts.length, previous = JSON.stringify(h.stored().machines['s:' + serial]);
+  h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+  await h.select({ ...profile, title: 'Other program' });
+  await h.settle();
+  const s = h.status();
+  assert.notEqual(s.context, before, 'the old authorization context is invalidated');
+  assert.deepEqual(s.target, { model: 'DE1Pro', serial: secondSerial });
+  assert.equal(s.ready, true); assert.equal(s.held, null);
+  assert.equal(h.posts.length, posted, 'the switch itself sends no calibration command');
+  assert.ok(s.decisions.some(d => d.reason === 'target_changed'));
+  const record = h.stored().machines['s:' + secondSerial];
+  assert.equal(record.baseline, 1.13); assert.equal(record.expected, 1.13);
+  assert.equal(JSON.stringify(h.stored().machines['s:' + serial]), previous, 'the previous DE1 record is untouched');
+  h.plugin.onUnload();
+});
+
+test('a switch observed while a deferred write waits drops that authorization and never sends it', async () => {
+  const h = harness({ shots: [shot()] });
+  await h.start(); h.state = 'espresso'; await h.store();
+  assert.ok(h.status().pending); assert.equal(h.posts.length, 0);
+  h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+  h.state = 'idle';
+  await h.event('stateUpdate', {});
+  await h.settle();
+  assert.equal(h.posts.length, 0, 'the old authorization is never dispatched at the new machine');
+  assert.equal(h.status().pending, null);
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial: secondSerial });
+  assert.equal(h.status().held, null); assert.equal(h.status().ready, true);
+  h.plugin.onUnload();
+});
+
+test('a switch during an awaited storage acknowledgement invalidates the staged authorization', async () => {
+  const h = harness({ shots: [shot()] });
+  await h.start();
+  h.holdAckWhere = payload => !!payload.pending;
+  const storing = h.store();
+  await h.waitAck();
+  h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+  h.releaseAck();
+  await storing;
+  await h.settle();
+  assert.equal(h.posts.length, 0);
+  assert.equal(h.stored().pending, null, 'a staged intent that was never dispatched is rolled back, not retained');
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial: secondSerial });
+  assert.equal(h.status().ready, true);
+  h.plugin.onUnload();
+});
+
+test('a retained unresolved intent is never cleared, moved or resent by an automatic switch', async () => {
+  const seed = harness(); await seed.start(); seed.failPost = true; await seed.store();
+  const saved = seed.stored(), pending = JSON.stringify(saved.pending);
+  assert.ok(saved.pending); seed.plugin.onUnload();
+  const h = harness({ saved }); h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+  await h.start();
+  assert.equal(h.status().held, 'unresolved_write_intent');
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial: secondSerial }, 'the detected target stays readable');
+  assert.equal(JSON.stringify(h.stored().pending), pending, 'the retained intent is preserved exactly');
+  assert.equal(h.posts.length, 0);
+  assert.equal(h.stored().machines['s:' + secondSerial], undefined, 'the new target gets no record or command');
+  h.plugin.onUnload();
+});
+
+test('a disconnected machine stays inactive until Check again re-detects it, with no command', async () => {
+  const h = harness(); h.connection = 'disconnected';
+  await h.start();
+  assert.equal(h.status().held, 'no_current_machine');
+  assert.equal(h.status().target, null);
+  h.connection = 'connected';
+  const before = h.status();
+  const result = await h.recover({ action: 'retry_read', context: before.context, profileKey: before.profile?.key ?? null });
+  assert.equal(result.status, 200);
+  assert.equal(JSON.parse(result.body).calibrationCommandSent, false);
+  assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial });
+  assert.equal(h.posts.length, 0);
+  h.plugin.onUnload();
+});
+
+test('a shot from another DE1 is rejected and never rebinds the target', async () => {
+  const h = harness(); await h.start();
+  const foreign = shot('foreign'); foreign.workflow.machine.serialNumber = secondSerial;
+  h.shots.push(foreign);
+  await h.store('foreign');
+  assert.equal(h.status().target.serial, serial);
+  assert.equal(h.posts.length, 0);
+  assert.ok(h.status().decisions.some(d => d.reason === 'wrong_shot_machine' && d.shotId === 'foreign'));
+  assert.equal(h.stored().machines['s:' + secondSerial], undefined);
+  h.plugin.onUnload();
+});
+
+test('a mode request that observes a switch reports stale context and sends nothing', async () => {
+  const h = harness(); await h.start();
+  const s = h.status(), body = { mode: 'manual', value: 2, profileKey: s.profile.key, context: s.context };
+  h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+  const response = await h.plugin.__httpRequestHandler({ endpoint: 'mode', method: 'POST', body });
+  assert.equal(response.status, 409);
+  assert.equal(JSON.parse(response.body).error, 'stale_context');
+  assert.equal(h.posts.length, 0);
+  await h.settle();
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial: secondSerial });
+  h.plugin.onUnload();
+});
+
+test('a new DE1 never inherits the previous machine Manual choice', async () => {
+  const h = harness(); await h.start(); await h.mode('manual', 2);
+  const posted = h.posts.length;
+  assert.equal(posted, 1, 'A applies its own remembered Manual choice');
+  h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+  assert.equal((await h.mode('auto')).status, 409);
+  await h.settle();
+  assert.equal(h.posts.length, posted, 'the unseen DE1 receives no inherited Manual command');
+  assert.deepEqual(h.stored().machines['s:' + secondSerial].overrides, {});
+  assert.deepEqual(h.stored().machines['s:' + secondSerial].manual, {});
+  assert.equal(h.stored().machines['s:' + serial].overrides['t:Trial'], 2, "A's own choice is untouched");
+  h.plugin.onUnload();
+});
+
+test('a switch uses that DE1\'s own saved record, never the previous machine\'s settings', async () => {
+  const saved = { version: 2, machines: {
+    ['s:' + serial]: { baseline: 1.13, expected: 1.13, highWater: -1, consumed: [], programs: {}, overrides: {}, manual: {} },
+    ['s:' + secondSerial]: { baseline: 1.4, expected: 1.4, highWater: -1, consumed: [], programs: {}, overrides: {}, manual: {} },
+  }, pending: null };
+  const h = harness({ saved }); await h.start(); await h.settle();
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial });
+  h.current = 1.4;                                 // DE1 B is connected with its own calibration
+  h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+  const posted = h.posts.length;
+  assert.equal((await h.mode('auto')).status, 409);
+  await h.settle();
+  assert.deepEqual(h.status().target, { model: 'DE1Pro', serial: secondSerial });
+  assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+  assert.equal(h.stored().machines['s:' + secondSerial].expected, 1.4, 'B keeps its own expected value');
+  assert.equal(h.stored().machines['s:' + serial].expected, 1.13, 'A is untouched');
+  assert.equal(h.posts.length, posted, 'the recorded state alone never sends a calibration command');
+  h.plugin.onUnload();
+});
+
+// #3 follow-up: the controller must observe a new target from routine host events and from the
+// panel's own read-only correlation, so an idle A -> B with an unchanged profile no longer waits
+// for a mode action. Observation is throttled, never overlaps and stays on the serialized chain.
+const thirdSerial = 'third-de1';
+function shotAt(id, serialNumber, multiplier, second) {
+  const record = shot(id, multiplier, second);
+  record.workflow.machine.serialNumber = serialNumber;
+  return record;
+}
+
+test('an idle switch with an unchanged profile is observed and bound without a mode action, and the new DE1 then learns', async () => {
+  const clock = controlledClock();
+  const h = harness({ clock, shots: [] });
+  try {
+    await h.start();
+    assert.deepEqual(h.status().target, { model: 'DE1Pro', serial });
+    const before = h.status().context, posted = h.posts.length;
+    const previous = JSON.stringify(h.stored().machines['s:' + serial]);
+    clock.tick(3000);
+    h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+    h.current = 1.02;
+    h.shots = [shotAt('b-first', secondSerial, 1.6, 2)];
+    await h.event('stateUpdate', {});
+    await h.settle();
+    const switched = h.status();
+    assert.deepEqual(switched.target, { model: 'DE1Pro', serial: secondSerial });
+    assert.equal(switched.ready, true); assert.equal(switched.held, null); assert.equal(switched.pending, null);
+    assert.notEqual(switched.context, before, 'the previous context and any draft bound to it are invalidated');
+    assert.equal(h.posts.length, posted, 'observing and arming the new DE1 send no calibration command');
+    const record = h.stored().machines['s:' + secondSerial];
+    assert.equal(record.baseline, 1.02, 'the new DE1 adopts its own live value');
+    assert.equal(record.expected, 1.02);
+    assert.equal(JSON.stringify(h.stored().machines['s:' + serial]), previous, 'the previous DE1 record is untouched');
+    await h.store('b-first');
+    await h.settle();
+    assert.equal(h.posts.length, posted + 1, 'a shot stored at the new DE1 is learned and applied to it');
+    assert.equal(h.posts.at(-1).flowMultiplier, Math.round(fitFlowZeroLag(h.shots[0]).multiplier * 1000) / 1000);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('a burst of idle events observes once per cooldown and never overlaps a running snapshot', async () => {
+  const clock = controlledClock();
+  const h = harness({ clock });
+  try {
+    await h.start();
+    clock.tick(3000);
+    let mark = h.calls.length;
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.deepEqual(reads(h, mark), snapshotPaths, 'one observation, and no duplicate snapshot');
+    mark = h.calls.length;
+    await h.event('stateUpdate', {});
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.deepEqual(reads(h, mark), [], 'the cooldown keeps a chatty host from storming the controller');
+    clock.tick(2000);
+    mark = h.calls.length;
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.deepEqual(reads(h, mark), snapshotPaths, 'the cooldown expires without a timer of its own');
+    let release;
+    h.hook = u => { if (u.pathname.endsWith('/machine/calibration')) { h.hook = null; return new Promise(resolve => { release = resolve; }); } };
+    clock.tick(2000);
+    mark = h.calls.length;
+    const first = h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(typeof release, 'function', 'the first observation is still reading');
+    const second = h.event('stateUpdate', {});
+    await second;
+    release();
+    await first;
+    await h.settle();
+    assert.deepEqual(reads(h, mark), snapshotPaths, 'an event that arrives mid-observation starts no second snapshot');
+  } finally { h.plugin.onUnload(); }
+  // A write awaiting its storage acknowledgement is never interleaved by an idle event.
+  const acked = harness({ clock, shots: [shot('acked', 1.45, 2)] });
+  try {
+    await acked.start();
+    let hold = true;
+    acked.holdAckWhere = () => { const holdThis = hold; hold = false; return holdThis; };
+    const storing = acked.store('acked');
+    await acked.waitAck();
+    clock.tick(3000);
+    const markAck = acked.calls.length;
+    await acked.event('stateUpdate', {});
+    await acked.settle();
+    assert.deepEqual(reads(acked, markAck), [], 'the acknowledgement window is not interleaved by an observation');
+    acked.releaseAck();
+    await storing;
+    await acked.settle();
+  } finally { acked.plugin.onUnload(); }
+});
+
+test('a panel read of another DE1 makes the controller observe it and bind it with no command', async () => {
+  const clock = controlledClock();
+  const h = harness({ clock });
+  try {
+    await h.start();
+    const before = h.status().context, posted = h.posts.length;
+    clock.tick(3000);
+    h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+    const model = await h.view();
+    const s = h.status();
+    assert.deepEqual(s.target, { model: 'DE1Pro', serial: secondSerial });
+    assert.notEqual(s.context, before, 'the panel read invalidates the previous context');
+    assert.deepEqual(model.target, { model: 'DE1Pro', serial: secondSerial });
+    assert.equal(model.targetText, 'Detected DE1: DE1Pro · second-de1');
+    assert.equal(h.posts.length, posted);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('repeated switches each move the context, and an old panel context can never save afterwards', async () => {
+  const clock = controlledClock();
+  const h = harness({ clock });
+  try {
+    await h.start();
+    const contexts = [h.status().context], posted = h.posts.length;
+    // A -> B by machine event, B -> C and C -> A by the panel's own read: both triggers must invalidate.
+    for (const [model, serialNumber, trigger] of [['DE1Pro', secondSerial, 'event'], ['DE1Plus', thirdSerial, 'view'], ['DE1Pro', serial, 'view']]) {
+      clock.tick(3000);
+      h.machine = { model, serialNumber };
+      if (trigger === 'event') { await h.event('stateUpdate', {}); await h.settle(); }
+      else { const served = await h.view(); assert.equal(served.context, h.status().context, 'the served panel context follows the observation'); }
+      const s = h.status();
+      assert.deepEqual(s.target, { model, serial: serialNumber });
+      assert.equal(s.ready, true); assert.equal(s.held, null);
+      contexts.push(s.context);
+    }
+    assert.equal(new Set(contexts).size, contexts.length, 'every observed switch is a new context');
+    const s = h.status(), body = { mode: 'manual', value: 2, profileKey: s.profile.key, context: contexts[0] };
+    assert.equal((await h.plugin.__httpRequestHandler({ endpoint: 'mode', method: 'POST', body })).status, 409,
+      'returning to the original DE1 does not revive the original context');
+    assert.equal(h.posts.length, posted, 'no switch sends a calibration command');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('a controller inventory read failure stops the skin and the served panel presenting the last machine as current', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  const surface = () => JSON.parse(h.plugin.__httpRequestHandler({ endpoint: 'skin' }).body).surfaces[0];
+  try {
+    await h.start();
+    const fresh = await h.view();
+    assert.equal(fresh.value, 1.13, 'the panel caches the machine and value its own bracket read');
+    assert.match(fresh.targetText, /Detected DE1: DE1Pro · trial-de1/);
+    assert.match(surface().text, /1\.130/);
+    clock.tick(3000);
+    // Only the inventory GET fails: the cached machine/info stays readable and unchanged, which is the stale-cache trap.
+    h.response = u => u.pathname === '/api/v1/devices' ? { ok: false, status: 503, json: async () => ({}) } : null;
+    const routine = h.event('stateUpdate', {});
+    await new Promise(resolve => setImmediate(resolve));
+    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    await routine;
+    const lost = h.status();
+    assert.equal(lost.held, 'read_failed:/devices');
+    assert.equal(lost.target, null);
+    assert.equal(lost.ready, false);
+    assert.equal(h.posts.length, 0);
+    // skin renders the panel's cache without any I/O, so this can only be the controller's own invalidation reaching it.
+    assert.equal(surface().text, 'Cal —');
+    const served = await h.view();
+    assert.equal(served.value, null, 'a failed inventory read is never served as a current value');
+    assert.equal(served.target, null);
+    assert.equal(served.targetText, 'No current DE1 detected');
+    assert.equal(served.lastDetected, null, 'the controller has no bound machine left to label as last seen');
+    assert.match(served.notice, /Cannot read the connected DE1/);
+    assert.equal(served.canSetMode, false);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('an observed disconnection clears readiness and the last target, and only Check again re-detects it', async () => {
+  const clock = controlledClock();
+  const h = harness({ clock });
+  try {
+    await h.start();
+    const before = h.status();
+    clock.tick(3000);
+    h.connection = 'disconnected';
+    await h.event('stateUpdate', {});
+    await h.settle();
+    const lost = h.status();
+    assert.equal(lost.ready, false);
+    assert.equal(lost.held, 'no_current_machine');
+    assert.equal(lost.target, null, 'the last bound machine is never reported as current');
+    assert.notEqual(lost.context, before.context, 'the context moves so drafts and deferred work die');
+    assert.equal(lost.canRetryRead, true); assert.equal(lost.canSetMode, false);
+    assert.equal(h.posts.length, 0);
+    clock.tick(3000);
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(h.status().held, 'no_current_machine', 'a routine event never recovers a pause implicitly');
+    h.connection = 'connected';
+    const result = await h.recover({ action: 'retry_read', context: lost.context, profileKey: lost.profile.key });
+    assert.equal(result.status, 200);
+    const back = h.status();
+    assert.equal(back.ready, true); assert.equal(back.held, null);
+    assert.deepEqual(back.target, { model: 'DE1Pro', serial });
+    assert.equal(h.posts.length, 0);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('the same serial reporting another supported model moves the context and rebinds without a write', async () => {
+  const clock = controlledClock();
+  const h = harness({ clock });
+  try {
+    await h.start();
+    const before = h.status(), posted = h.posts.length;
+    clock.tick(3000);
+    h.machine = { model: 'DE1Plus', serialNumber: serial };
+    await h.event('stateUpdate', {});
+    await h.settle();
+    const s = h.status();
+    assert.deepEqual(s.target, { model: 'DE1Plus', serial }, 'a model change on the same serial is a new target identity');
+    assert.notEqual(s.context, before.context);
+    assert.equal(s.ready, true); assert.equal(s.held, null);
+    assert.equal(h.posts.length, posted);
+    const body = { mode: 'manual', value: 2, profileKey: s.profile.key, context: before.context };
+    assert.equal((await h.plugin.__httpRequestHandler({ endpoint: 'mode', method: 'POST', body })).status, 409);
   } finally { h.plugin.onUnload(); }
 });
