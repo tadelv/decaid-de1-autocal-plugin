@@ -6,7 +6,7 @@ A [Decaid](https://decentespresso.com/docs/how_to_install_skins_or_plugins_on_de
 
 **Source is not a published release.** This README describes 2.1.0. Check [published releases](https://github.com/tadelv/decaid-de1-autocal-plugin/releases/latest) and that version's release notes before installing; Git installation fetches the latest published release, not this source branch.
 
-New here? Start at [Installation and setup](#installation-and-setup). Updating from 2.0.x? Read the [2.1.0 upgrade and release notes](docs/RELEASE-2.1.0.md) before updating: machine selection and Manual matching have changed. The [2.0.4 release record](docs/RELEASE-2.0.4.md) is historical; current source setup is governed by this README and the [UI details](docs/UI.md).
+New here? Start at [Installation and setup](#installation-and-setup). Updating from 2.0.x? Read the [2.1.0 release notes](docs/RELEASE-2.1.0.md) for the automatic update contract and the machine/Manual identity changes; installing or reloading needs no operator procedure. The [2.0.4 release record](docs/RELEASE-2.0.4.md) is historical; current source setup is governed by this README and the [UI details](docs/UI.md).
 
 ## Installation and setup
 
@@ -60,7 +60,7 @@ Earlier plugin versions stored Manual values under the exact profile title. Thos
 Read the panel's mode line before you use the machine normally:
 
 - Look for **Automatic — adjusts after usable shots** (or **Manual — keep ×…**), a read-only **Detected DE1**, a multiplier reading, and **no connection, pause or pending-change warning**. The mode line alone does not prove that the latest read succeeded.
-- **Calibration is off** means changes are disabled; **Connecting to your machine…** means it is not ready to calibrate. Check the settings or connection before expecting automatic updates.
+- **Calibration is off** means changes are disabled; **Waiting for a safe startup — resumes automatically** means the plugin is not ready to calibrate yet (for example the machine is busy, still connecting or was briefly unreadable) and will continue by itself; it does not need a mode choice, a setting change or **Check again**. **Connecting to your machine…** means no reading has completed yet.
 - **Waiting for the machine to be idle** or **Wait for the current change to finish.** means a change may still be pending. Wait before starting another shot; use the troubleshooting section if it does not clear.
 
 The big number in the panel and the `×…` on Brew are the **last value read from the machine**, not a proposed target or a guarantee of the value right now. **Check again** requests a fresh reading. **More details → Last value set** shows the last value the plugin itself wrote and verified.
@@ -73,7 +73,7 @@ Auto is per profile: the plugin records a multiplier for each profile it saw a u
 
 ### Other ways to install, and to update
 
-- **Updates:** keep using the same Git source. Decaid's plugin update check installs a newer release into the existing `auto-flow-cal.reaplugin` installation — you do not need to remove anything first. After an update, **close and reopen the calibration panel** so the new panel is loaded, then re-check the plugin settings.
+- **Updates:** keep using the same Git source. Decaid's plugin update check installs a newer release into the existing `auto-flow-cal.reaplugin` installation — you do not need to remove anything first, and you do not need to turn calibration off, wait for an attended update, or reopen the panel. The replaced plugin keeps your saved `Enabled` value and its per-DE1 records and finishes its own background startup: if the machine is busy, still connecting or briefly unreadable it waits unarmed and continues automatically once a stable idle reading succeeds. Refreshing an open panel is optional — it only reloads that panel's own page, which is cosmetic. A genuinely uncertain earlier machine write still pauses for its explicit confirmation; that is a safety state, not an installation step.
 - **ZIP alternative (secondary route):** download the `auto-flow-cal-v<version>.zip` asset from the [published release](https://github.com/tadelv/decaid-de1-autocal-plugin/releases/latest) you want to install, and use Decaid's "install plugin" → ZIP-file option, following the [official Decaid instructions](https://decentespresso.com/docs/how_to_install_skins_or_plugins_on_decaid). No npm, build step or dependencies are needed on the tablet.
 - **Reinstalling is not a reset.** Saved calibration records live in the plugin's own storage (`calibration-v2`) and a reinstall does **not** guarantee that they are cleared. Do not reinstall to "fix" a pause.
 
@@ -103,12 +103,13 @@ Existing title-keyed Manual data written by earlier plugin versions is preserved
 
 ## If something looks wrong
 
-Start with **Check again** in the panel: it re-reads the machine and the profile and never sends a calibration command by itself. Common messages:
+Start with **Check again** in the panel when something is paused: it re-reads the machine and the profile and never sends a calibration command by itself. An ordinary startup wait after an update does not need it — the plugin continues by itself — and pressing it there sends no recovery request. Common messages:
 
 | What you see | What it means |
 |---|---|
 | **Calibration is off** / *Turn on Enable flow calibration…* | The master switch in the plugin settings is off. |
-| *No current DE1 could be verified* / **No current DE1 detected** | No single supported DE1 is connected and identifiable. Check the connection, then tap **Check again**. Calibration is inactive and nothing is sent. |
+| **Waiting for a safe startup — resumes automatically** | The plugin is not ready to calibrate yet (busy machine, still connecting or a read that failed) and continues by itself. No setting change, mode choice or **Check again** is needed; nothing was sent to the machine. |
+| *No current DE1 could be verified* / **No current DE1 detected** | No single supported DE1 is connected and identifiable. Calibration stays inactive and sends nothing; a plugin that has not finished its startup keeps rechecking by itself, and **Check again** stays available for a pause. |
 | *This machine is not supported* | The connected machine is not a traditional DE1 (for example Bengle). Connect a supported DE1 instead. |
 | *A different DE1 was detected* | The connected machine changed. Calibration follows the connected DE1 automatically; check the value before changing it. |
 | *More than one DE1 is connected* / *The DE1 connection is still changing* | The target is ambiguous, so calibration stays inactive until one DE1 is connected steadily. |
@@ -118,7 +119,9 @@ Start with **Check again** in the panel: it re-reads the machine and the profile
 
 While calibration is paused, shots are **not** evaluated, learned from or applied. The panel says so and counts the shots it skipped; those shots are excluded from later learning.
 
-**Temporary connection failures.** The controller retries a failed machine observation up to three times, with 0.5-second and 1-second waits. Each GET has a 5-second deadline; a complete observation can take longer. An initially unavailable machine identity is retried; a missing, zero, ambiguous or unsupported identity leaves calibration inactive with an actionable message and no command. If the attempts run out, check the connection and tap **Check again** to retry without restarting or deleting data. A connection that is lost while the plugin is running pauses calibration the same way and the last bound DE1 is no longer reported as current; polling the panel never rearms a paused controller.
+**Temporary connection failures.** The controller retries a failed machine observation up to three times, with 0.5-second and 1-second waits. Each GET has a 5-second deadline; a complete observation can take longer. An initially unavailable machine identity is retried; a missing, zero, ambiguous or unsupported identity leaves calibration inactive with an actionable message and no command. Availability is judged by state, not by which read failed: while the plugin is not ready and no safety pause owns it — including the very first setup, before any waiting state exists — a failed connection or workflow read, a busy machine or an unclear inventory is retried automatically instead of pausing calibration. If a *startup* runs out of attempts — including the startup of a plugin the host just replaced — the instance keeps waiting unarmed and continues by itself: a machine or profile event, or its own bounded serialized recheck (at most one event-driven observation per 500 ms window, a workflow event folded into that same check, plus a capped cadence over the first minute; it never overlaps and stops on unload), retries the same startup, so a busy, connecting or briefly unreadable machine finishes the update without anyone pressing **Check again**. An event that lands inside that window is not dropped: one coalesced trailing observation is kept for the end of the window, on its own timer and independent of the capped cadence, so a busy→idle transition still completes a startup whose periodic attempts are used up. The same holds when the event arrives while a startup read or its acknowledgement is already in flight: it is remembered and rechecked once after that work settles, never as a second overlapping read and never by polling — when an independent workflow read is what is still pending, the recheck waits on that read itself, so a slow read cannot spin the instance — and a safety pause or an unload cancels it. Readiness is only reported after the last startup write is acknowledged and a fresh reading still shows the same machine, profile, value and a safe state. A connection that is lost while the plugin is already running still pauses calibration and is resumed with **Check again**; polling the panel never rearms a paused controller, and no retained, outside-change or storage pause is ever cleared by the automatic startup retry. While the plugin is waiting for a safe startup, the panel says so even if its own read of the machine is still failing, so it never sends you to **Check again** for an ordinary disconnection.
+
+**Shots recorded while the plugin was not ready.** A shot taken before a plugin instance finished its startup — including one taken during an update and reported only afterwards, even when the host's history page does not show it yet — is not evaluated or learned. The readiness moment is a durable fence, and shots reported during startup keep their ids across the first startup failure, every retry and the acknowledged startup write, so they are excluded in this process and after a restart. A genuinely new shot recorded after startup is learned normally.
 
 **Switching machines.** There is no machine confirmation to accept. When a different DE1 is connected, the plugin re-reads it, uses that DE1's own saved record (or adopts its live value on a first visit) and sends no calibration command for the change. Work prepared for the previous machine is discarded, including a draft in the open panel, and a change that was already sent but not confirmed stays paused for its own machine: it is never cleared, moved or resent by the switch. A healthy switch is followed automatically: machine events and the panel's own reading both ask the controller to look again (at most once every two seconds), so a DE1 connected while the plugin is idle is adopted without a mode action. A pause never resumes that way; tap **Check again** to resume from the detected machine, and the existing recovery confirmation for an unresolved write still applies.
 
@@ -153,6 +156,12 @@ External edits pause application until explicitly reviewed. Ambiguous machine-wr
 
 <details>
 <summary>Technical details — recovery changes, storage, HTTP endpoints, development</summary>
+
+## What changed in 2.1.0
+
+- **Unattended updates complete themselves.** Decaid replaces plugin instances automatically, so a saved `Enabled` value, the per-DE1 ledger and the storage key survive the replacement and the new instance finishes its own startup. A machine that is busy, still connecting or briefly unreadable leaves it unarmed with no calibration command; it waits and continues automatically instead of parking an operator-only pause, with rate-limited rechecks that stop on unload. Nothing here requires turning calibration off, an attended update, reopening the panel or **Check again**. A shot recorded before the new instance was ready — including one whose event or history entry arrives late — is never learned.
+- **Recovery is still explicit where it must be.** A retained or uncertain write intent, an outside calibration change, unconfirmed storage and a malformed identity or saved state keep their own pause and confirmation; an update is never proof that an earlier command finished.
+- **Machine selection follows the connected DE1** (no serial setting) and **Manual follows the exact profile content** when the host reports `workflow.profileHash`, with labelled name-based compatibility on older hosts.
 
 ## What changed in 2.0.4
 

@@ -6,6 +6,7 @@ function createPlugin(host) {
   // The target is the automatically discovered connected DE1; there is no typed serial setting to read, block or
   // authorize it. The active profile identity is keyed by the host content hash for Manual ownership.
   var enabled = false, target = null, stopped = true, ready = false, hydrated = false, held = null;
+  var startup = null, startupTimer = null, startupTrailing = null, startupBusy = false, startupDirty = false, startupWaiter = null;
   var generation = 0, activeKey = null, activeTitle = null, activeHash = null, pending = null, waiting = null, retryQueued = false, lastRetry = 0, controlBusy = false;
   var identityState = null, hashCapable = false;
   var chain = Promise.resolve(), decisions = [], db = empty(), readStops = [];
@@ -13,6 +14,9 @@ function createPlugin(host) {
   var workflowCheck = null, workflowRevision = 0, recovering = false, recovery = null;
   var consentEpoch = 0, observed = null, consentedMode = null;
   var lastSnapshot = 0, observing = false, observeCooldown = 2000;
+  // Minimum spacing between event-driven startup rechecks: a machine can emit many events per second while a
+  // replacement waits, and each recheck is a complete observation.
+  var STARTUP_EVENT_INTERVAL = 500;
   var session = Date.now().toString(36) + '-' + Math.random().toString(36), revision = 0;
   var ui = createFlowCalibrationUI(host, get, status, models, uiObserved);
 
@@ -186,10 +190,132 @@ function createPlugin(host) {
   function hold(reason) {
     if (!outranks(reason)) return false;
     if (!held) skippedShots = { count: 0, lastShotId: null, lastAt: null, ids: [] };
+    // A real pause owns this instance from here on: an availability wait must not keep a recheck pending behind it.
+    if (startup) { clearTimeout(startupTimer); startupTimer = null; clearTimeout(startupTrailing); startupTrailing = null; startupDirty = false; startupWaiter = null; startup = null; }
     held = reason; pending = null; note(reason); return true;
   }
+  // A replacement instance that cannot finish its own startup yet -- the machine is busy, still connecting or one read
+  // failed -- is unavailable, not unconsented. Parking those reasons in the recovery pause is what made an update that
+  // landed during espresso wait for an operator forever. Only genuine availability reasons qualify: a retained intent,
+  // an outside calibration change, storage uncertainty and a malformed identity or saved state are never retried here.
+  function startupAvailability(reason) {
+    var r = String(reason || '');
+    return r === 'enable_only_while_idle' || r === 'startup_context_changed' ||
+      ['machine_connection_uncertain', 'no_current_machine', 'machine_inventory_unavailable',
+        'machine_inventory_invalid', 'machine_changed'].indexOf(r) >= 0 || r.indexOf('read_failed:') === 0;
+  }
+  function clearStartup() {
+    clearTimeout(startupTimer); startupTimer = null;
+    clearTimeout(startupTrailing); startupTrailing = null;
+    var resumed = startup;
+    if (!resumed) return;
+    startup = null;
+    // A workflow event admitted while this pass was still running is NOT dropped here: the waiter attached to it sees the
+    // instance ready and makes one current workflow observation, so a transition that arrived too late for the reading
+    // readiness was declared on is never stranded. A safety pause or an unload clears it instead (hold/stop).
+    note('startup_resumed', { startupReason: resumed.reason, attempts: resumed.attempts, automaticResume: true,
+      calibrationCommandSent: false });
+  }
+  // The instance stays unarmed and unready with every safety pause untouched; only this availability wait is replaced.
+  function waitStartup(reason) {
+    if (!enabled || stopped || held) return;
+    ready = false; pending = null;
+    // Skips reported while this instance was unready are kept across the first failure and every retry: they are the
+    // explicit evidence that those shots must not be learned later, and the acknowledged startup write persists them.
+    var attempts = (startup ? startup.attempts : 0) + 1, changed = !startup || startup.reason !== String(reason);
+    startup = { reason: String(reason), attempts: attempts, ticks: startup ? startup.ticks : 0,
+      eventAt: startup ? startup.eventAt : 0, at: new Date().toISOString() };
+    if (changed) note('startup_waiting', { startupReason: startup.reason, attempt: attempts, automaticResume: true,
+      calibrationCommandSent: false });
+    scheduleStartup();
+  }
+  // One bounded, throttled recheck at a time: the serialized chain already orders it with every write. The timer chain
+  // covers the first minute of a delayed update; after that the host's own machine and workflow events request the same
+  // single check, so a machine left off or busy for hours cannot produce an endless poll.
+  function scheduleStartup() {
+    clearTimeout(startupTimer); startupTimer = null;
+    if (!enabled || stopped || held || ready || !startup || startup.ticks >= 6) return;
+    var delay = Math.min(30000, 1000 * Math.pow(2, startup.ticks));
+    startup.ticks++;
+    startupTimer = setTimeout(function () { startupTimer = null; startupCheck(); }, delay);
+  }
+  function startupCheck(trigger) {
+    if (!enabled || stopped || held || ready || !hydrated) return null;
+    if (startupBusy || controlBusy || waiting || recovering || workflowCheck || !startup) {
+      // An event that arrives while startup-relevant work is in flight cannot be observed by that work: remember it and
+      // attach exactly one continuation to the promise that is ACTUALLY blocking this check -- the standalone workflow
+      // read when that is the blocker, otherwise the serialized chain. A burst adds no second continuation and nothing
+      // polls the blocker with a timer. `!startup` is the initial arming window, before any deferred-startup state
+      // exists: the arming pass on that chain is the only thing that can make this instance ready, so a host workflow
+      // event there is admitted by the same single continuation instead of starting its own read or a second pass.
+      rememberStartupEvent(trigger);
+      return null;
+    }
+    var now = Date.now();
+    // Serializing alone is not throttling: a burst of machine events (substates, temperatures) would otherwise run one
+    // complete observation per event. Only one event-driven recheck is allowed per throttle window; the events inside
+    // it are covered by the recheck the wait already scheduled, and a genuine transition after a quiet period (the
+    // first event of a new window) still runs at once.
+    if (trigger === 'event' && startup.eventAt && now - startup.eventAt < STARTUP_EVENT_INTERVAL) {
+      // A throttled event is not dropped: one bounded trailing observation is kept for the end of the window, on its
+      // own timer and independent of the periodic retry budget, so the final idle transition still completes a startup
+      // whose periodic attempts are exhausted. It is coalesced (a burst keeps exactly one) and never slides: later
+      // events cannot postpone it.
+      scheduleTrailing();
+      return null;
+    }
+    if (trigger === 'event' || trigger === 'trailing') startup.eventAt = now;
+    startupDirty = false;
+    startupBusy = true;
+    return serialized(arm).then(function () { startupBusy = false; }, function () { startupBusy = false; });
+  }
+  // One coalesced continuation on the work that actually blocks the startup recheck. It consumes the remembered event
+  // only when that work has settled, attaches at most once per blocking promise, and then runs the ordinary throttled
+  // startup check itself (serialized, single-flight) instead of polling with a timer.
+  function rememberStartupEvent(trigger) {
+    if (trigger !== 'event' && trigger !== 'trailing') return;
+    startupDirty = true;
+    var blocker = workflowCheck || chain;
+    if (startupWaiter && startupWaiter.on === blocker) return;
+    var waiter = { on: blocker };
+    startupWaiter = waiter;
+    function settled() {
+      if (startupWaiter === waiter) startupWaiter = null;
+      if (!startupDirty) return;
+      startupDirty = false;
+      if (!enabled || stopped || held) return;
+      // The pass that was in flight made this instance ready: one current workflow observation applies whatever arrived
+      // too late for the reading that readiness was declared on, so a final transition is never stranded by suppression.
+      if (ready) return workflowUpdated();
+      if (!startup) return;
+      // Something else is still in flight: remember the event again and wait on that work instead of polling for it.
+      if (startupBusy || controlBusy || waiting || recovering || workflowCheck) { rememberStartupEvent('event'); return; }
+      startupCheck('event');
+    }
+    Promise.resolve(blocker).then(settled, settled);
+  }
+  function scheduleTrailing() {
+    if (startupTrailing || !enabled || stopped || held || ready || !startup) return;
+    var wait = Math.max(1, STARTUP_EVENT_INTERVAL - (Date.now() - (startup.eventAt || 0)));
+    startupTrailing = setTimeout(function () {
+      startupTrailing = null;
+      if (!enabled || stopped || held || ready || !startup) return;
+      startupCheck('trailing');
+    }, wait);
+  }
+  // Startup availability is lifecycle, not machinery: while this instance is not ready and no safety pause owns it --
+  // the initial arming pass included, before any deferred-startup state exists -- a transient availability failure is a
+  // deferral, whichever path raised it. Once the instance is ready, the same failure keeps its existing explicit
+  // recovery, and every non-availability failure (retained intent, outside change, storage uncertainty, malformed
+  // identity or state) is a hold in both states.
+  function startupDeferral(reason) { return !held && !ready && startupAvailability(reason); }
   function serialized(work) {
-    chain = chain.then(work).catch(function (error) { if (!error.cancelledRead) hold(String(error.message || error)); });
+    chain = chain.then(work).catch(function (error) {
+      if (error.cancelledRead) return;
+      var reason = String(error.message || error);
+      if (startupDeferral(reason)) { waitStartup(reason); return; }
+      hold(reason);
+    });
     return chain;
   }
   function cancelledRead() { var error = new Error('read_cancelled'); error.cancelledRead = true; return error; }
@@ -384,7 +510,7 @@ function createPlugin(host) {
     if (!switched) return;
     generation++; pending = null; recovery = null; ready = false;
     note('target_changed', { model: next.model, serial: next.serial });
-    if (!held && enabled && !stopped) serialized(function () { return arm(); });
+    if (!held && enabled && !stopped) serialized(arm);
   }
   // A new target is observed by more than the next write: an idle machine event or the panel's own read may ask the
   // controller to look again, so a healthy A -> B switch is followed without a mode action. Both triggers share one
@@ -475,6 +601,9 @@ function createPlugin(host) {
   async function settleWorkflow() {
     while (workflowCheck) { var current = workflowCheck; await current; if (workflowCheck === current) break; }
   }
+  // One workflow read at a time only while this instance is not ready. An event that arrives with a startup wait pending
+  // is the same event-driven recheck as a machine event and is admitted by the serialized startup gate above (throttled,
+  // coalesced, one trailing observation). An already running instance keeps its own workflow sync untouched.
   function workflowUpdated() {
     // Events invalidate cached knowledge; only the current REST workflow selects the profile.
     var rev = ++workflowRevision, authorize = ready && !held && !recovering;
@@ -491,6 +620,7 @@ function createPlugin(host) {
         var reason = String(error.message || error);
         if (reason === 'profile_identity_unavailable' || reason === 'profile_name_unavailable') holdIdentity({ reason: reason, available: false, hash: null,
           title: activeTitle, key: activeKey, serial: targetSerial(), source: null, value: null });
+        else if (startupDeferral(reason)) waitStartup(reason);
         else hold(reason);
       }
       return null;
@@ -498,7 +628,11 @@ function createPlugin(host) {
     workflowCheck = check;
     check.then(function () { if (workflowCheck === check) { workflowCheck = null; ui.changed(); } });
     return check.then(function (result) {
-      if (!result || !authorize || !alive(result.token)) return;
+      if (!result || !authorize || !alive(result.token)) {
+        // A workflow event is the second host event that may resume a deferred startup, on the same single check.
+        if (!held && startup && !stopped) return startupCheck('event');
+        return;
+      }
       if (result.changed) return serialized(function () { return activate(result.token); });
       if (pending && !retryQueued && Date.now() - lastRetry >= 500) {
         retryQueued = true; lastRetry = Date.now();
@@ -535,10 +669,34 @@ function createPlugin(host) {
       else autoStart(m, s, null);
     }
     await fenceHistory(m);
+    // A shot recorded before this instance was ready cannot teach, even when its event or its history entry arrives
+    // late: the host stamps shots with the same clock the plugin reads, so this instance's start is a durable lower
+    // bound (the existing monotonic history cutoff) and readiness closes the remaining window below.
+    m.recoveryCutoff = Math.max(typeof m.recoveryCutoff === 'number' ? m.recoveryCutoff : -Infinity, Date.now());
+    // Shots the host reported while this instance was still unready are excluded by the acknowledgement that makes it
+    // ready, so a delayed delivery of one of them cannot later teach from it.
+    mergeSkipped(db);
     await save();
-    var final = await snapshot();
-    if (stopped || token !== generation || final.key !== s.key || final.hash !== s.hash || final.value !== s.value || !final.safe) throw new Error('startup_context_changed');
+    // Readiness is declared only on a reading taken AFTER the last write this instance made. A skip that arrives inside
+    // an acknowledgement is excluded by another write, and the machine may move on while that write is unacknowledged,
+    // so the context is re-read after it. The loop is bounded: a host that keeps reporting new skips cannot keep this
+    // instance writing or arm it on a stale reading -- it fails closed into the deferred startup instead.
+    var final = null;
+    for (var attempt = 0; ; attempt++) {
+      final = await snapshot();
+      if (stopped || token !== generation || final.key !== s.key || final.hash !== s.hash || final.value !== s.value || !final.safe) {
+        throw new Error('startup_context_changed');
+      }
+      var extra = mergeSkipped(db);
+      if (!extra) break;
+      if (attempt >= 2) throw new Error('startup_context_changed');
+      await save();
+    }
+    // The readiness instant itself. It is kept in memory rather than written again: a later instance's arm fence is
+    // after it, so a restart cannot reopen the window it closes.
+    m.recoveryCutoff = Math.max(m.recoveryCutoff, Date.now());
     ready = true;
+    clearStartup();
     note('armed_for_new_shots', { serial: s.serial, model: s.model, current: s.value, profileHash: s.hash, queuedWriteProtection: 'best_effort_only' });
     // Only an active Manual choice for this exact identity is ever applied here; a staged or legacy value never is.
     if (activeManual(m, s) !== undefined) await activate(token);
@@ -1321,14 +1479,17 @@ function createPlugin(host) {
       target: target ? { model: target.model, serial: target.serial } : null,
       fitMethod: 'fixed_zero_lag_v2', gain: 1, perShotCap: null, bounds: [0.35, 2], deadband: 0.01,
       queuedWriteProtection: 'best_effort_only', persistentManualOverride: true,
-      held: held, pending: pending, unresolvedIntent: db.pending, recovery: recovery,
+      held: held, startup: startup ? { reason: startup.reason, attempts: startup.attempts, automatic: true,
+        at: startup.at } : null, pending: pending, unresolvedIntent: db.pending, recovery: recovery,
       verificationFailure: db.pending && db.pending.verification || null, machines: db.machines, decisions: decisions,
-      shotsSkippedWhilePaused: { active: !!held, count: skippedShots.count,
+      shotsSkippedWhilePaused: { active: !!(held || startup), count: skippedShots.count,
         lastShotId: skippedShots.lastShotId, lastAt: skippedShots.lastAt } };
   }
   function stop() {
     ui.stop();
     stopped = true; ready = false; generation++; pending = null;
+    clearTimeout(startupTimer); startupTimer = null; clearTimeout(startupTrailing); startupTrailing = null;
+    startup = null; startupBusy = false; startupDirty = false; startupWaiter = null;
     readStops.slice().forEach(function (cancel) { cancel(); });
     if (waiting) { clearTimeout(waiting.timer); var reject = waiting.reject; waiting = null; reject(new Error('unloaded')); }
   }
@@ -1351,24 +1512,38 @@ function createPlugin(host) {
       }
       if (event.name === 'storageRead' && event.payload && event.payload.key === STORAGE_KEY && !hydrated) {
         hydrated = true;
+        // The initial arming pass is startup work like any other: a host workflow event that arrives inside it is admitted
+        // by the same coalesced startup gate (below) instead of starting its own workflow read.
+        startupBusy = true;
         return serialized(async function () {
           db = event.payload.value == null ? empty() : validate(event.payload.value);
           await arm();
-        });
+        }).then(function () { startupBusy = false; });
       }
       if (event.name === 'shutdown') { stop(); return; }
-      if (event.name === 'workflowUpdated' && enabled && hydrated && !stopped) return workflowUpdated();
-      if (!enabled || !ready || held) {
+      // A workflow event before this instance is ready is the same event-driven recheck as a machine event: the startup
+      // pass reads the workflow itself, so routing it through the throttled startup check keeps a burst from running one
+      // standalone workflow read per event or overlapping the serialized startup -- in the initial arming window too,
+      // before any deferred-startup state exists. An instance that is already running keeps its own workflow sync.
+      if (event.name === 'workflowUpdated' && enabled && hydrated && !stopped) {
+        if (!ready) return startupCheck('event');
+        return workflowUpdated();
+      }
+      if (!enabled || !ready || held || startup) {
         // A paused plugin never evaluates, learns from or applies a shot, and says so instead of silently dropping
         // the event. The shot is reported as skipped and its exclusion travels with the snapshot that ends the pause,
         // so after an acknowledged recovery a replay -- in this process or after a restart -- cannot teach Auto from a
-        // reported skip.
-        if (held && event.name === 'shotStored' && event.payload && event.payload.id != null) {
+        // reported skip. A shot that arrives before this instance is ready is reported for the same reason: the
+        // acknowledged startup write carries its id.
+        if (enabled && event.name === 'shotStored' && event.payload && event.payload.id != null) {
           var skipped = String(event.payload.id);
           if (skippedShots.ids.indexOf(skipped) < 0) skippedShots.ids.push(skipped);
           skippedShots.count++; skippedShots.lastShotId = skipped; skippedShots.lastAt = new Date().toISOString();
-          note('shot_skipped_while_paused', { shotId: skipped, held: held });
+          note('shot_skipped_while_paused', { shotId: skipped, held: held || (startup ? startup.reason : 'startup_incomplete') });
         }
+        // A routine state event is the automatic way a deferred startup resumes. It never touches a recovery pause:
+        // an explicit unresolved command, outside change or storage uncertainty still needs its own settled review.
+        if (!held && startup && event.name === 'stateUpdate') return startupCheck('event');
         return;
       }
       if (event.name === 'shotStored' && event.payload && event.payload.id != null) {

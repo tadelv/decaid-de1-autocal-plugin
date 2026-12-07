@@ -96,12 +96,18 @@ function controlledTimers(clock) {
   };
 }
 
+// Every harness runs the plugin on an explicit clock so its readings, retry windows and the readiness fence are
+// deterministic. The base is the fixture timeline (2026-11-26T12:00:00Z) and it does not advance on its own: a test that
+// needs time to pass ticks its own clock, and a test that needs an exact instant passes one in.
+const FIXTURE_EPOCH = Date.parse('2026-11-26T12:00:00.000Z');
+
 function harness(options = {}) {
   const calls = [], writes = [], posts = [];
   let plugin, stored = options.saved, acknowledged = options.saved;
+  const clock = options.clock || controlledClock(FIXTURE_EPOCH);
   const h = { current: 1.13, state: 'idle', workflow: { profile: structuredClone(profile) },
     machine: { model: 'DE1Pro', serialNumber: serial }, connection: 'connected', devices: null, shots: options.shots || [shot()],
-    history: [{ timestamp: '2026-11-26T12:00:00.000000' }], calls, writes, posts,
+    history: [{ timestamp: '2026-11-26T12:00:00.000000' }], clock, calls, writes, posts,
     failStorage: false, failStorageAt: null, persistThenThrow: false, storageAttempts: 0, holdAckAt: null, holdAckWhere: null, heldAck: null, failPost: false, wrongReadback: false, hook: null, ackHook: null, response: null,
     noProfileHash: false,
     status: () => JSON.parse(plugin.__httpRequestHandler({ endpoint: 'status' }).body),
@@ -159,8 +165,10 @@ function harness(options = {}) {
       else queueMicrotask(fire);
     }
   } };
-  plugin = vm.runInNewContext((options.seam ? instrumented(payload.plugin) : payload.plugin) + '\ncreatePlugin', {
-    ...(options.clock ? { Date: options.clock.Date } : {}),
+  // `source` runs another real bundle (for example the frozen 2.0.4 fixture) on the same host simulation.
+  const bundle = options.source || payload.plugin;
+  plugin = vm.runInNewContext((options.seam ? instrumented(bundle) : bundle) + '\ncreatePlugin', {
+    Date: clock.Date,
     setTimeout: options.timers ? options.timers.setTimeout : (fn, delay) => setTimeout(fn, options.ack === false || options.ackAt ? 5 : delay),
     clearTimeout: options.timers ? options.timers.clearTimeout : clearTimeout,
     fetch: async (url, init = {}) => {
@@ -243,17 +251,21 @@ test('unresponsive reads have a deadline and bounded attempts instead of blockin
   try {
     const start = h.start().then(() => { finished = true; });
     await new Promise(resolve => setImmediate(resolve));
-    for (let i = 0; i < 10 && timers.size; i++) await timers.next();
+    for (let i = 0; i < 10 && !finished; i++) await timers.next();
     assert.equal(finished, true, 'a never-resolving GET must not leave startup waiting forever');
     await start;
-    assert.equal(attempts, 3);
-    assert.equal(h.status().held, 'read_failed:/machine/info');
+    assert.equal(attempts, 3, 'one startup pass is bounded');
+    // An updated instance whose own startup reads ran out keeps waiting for availability instead of demanding an
+    // operator retry; exactly one bounded recheck is pending.
+    assert.equal(h.status().held, null);
+    assert.equal(h.status().startup.reason, 'read_failed:/machine/info');
+    assert.equal(h.status().canRetryRead, false);
     assert.equal(h.posts.length, 0);
-    assert.equal(timers.size, 0);
+    assert.equal(timers.size, 1);
   } finally { h.plugin.onUnload(); }
 });
 
-test('after read retries run out, an explicit connection retry resumes without restart, data deletion or calibration commands', async () => {
+test('when startup reads run out the replacement resumes by itself, without an operator retry or calibration command', async () => {
   const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
   h.response = u => u.pathname.endsWith('/machine/info') ? { ok: false, status: 503, json: async () => ({}) } : null;
   try {
@@ -261,17 +273,21 @@ test('after read retries run out, an explicit connection retry resumes without r
     await new Promise(resolve => setImmediate(resolve));
     for (let i = 0; i < 10 && timers.size; i++) await timers.next();
     await start;
-    assert.equal(h.status().held, 'read_failed:/machine/info');
+    assert.equal(h.status().startup.reason, 'read_failed:/machine/info');
     h.response = null;
-    const before = h.status(); await h.view();
-    assert.equal(h.status().held, before.held, 'polling remains observational');
+    const before = h.status();
+    await h.view();
+    assert.equal(h.status().startup.reason, before.startup.reason, 'polling remains observational');
+    assert.equal(h.status().ready, false, 'a panel read never rearms a waiting controller');
+    // Nothing was paused, so there is nothing to retry explicitly: the old Check again path is not the way on.
     const body = { action: 'retry_read', context: before.context, profileKey: before.profile?.key ?? null };
-    const result = await h.recover(body);
-    assert.equal(result.status, 200);
-    assert.equal(JSON.parse(result.body).calibrationCommandSent, false);
-    assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+    assert.equal((await h.recover(body)).status, 409);
+    assert.equal(timers.size, 1, 'the bounded recheck is the automatic way on');
+    await timers.next();
+    await h.settle();
+    assert.equal(h.status().ready, true, 'the pending automatic recheck resumes the same startup');
+    assert.equal(h.status().held, null); assert.equal(h.status().startup, null);
     assert.equal(h.posts.length, 0);
-    assert.equal((await h.recover(body)).status, 409, 'an old retry cannot rearm a healthy controller');
   } finally { h.plugin.onUnload(); }
 });
 
@@ -532,16 +548,21 @@ test('startup can recover a temporary read while the initial workflow event arri
   } finally { h.plugin.onUnload(); }
 });
 
-for (const setup of ['busy', 'profile-changed']) test(`Check again can resume after ${setup} setup without a reinstall or calibration write`, async () => {
+for (const setup of ['busy', 'profile-changed']) test(`a replacement after ${setup} setup resumes its own startup without Check again or a calibration write`, async () => {
   const h = harness();
   try {
     if (setup === 'busy') h.state = 'espresso';
     else h.ackHook = () => { h.ackHook = null; h.select({ ...profile, title: 'Profile selected during setup' }); };
     await h.start();
-    assert.equal(h.status().held, setup === 'busy' ? 'enable_only_while_idle' : 'startup_context_changed');
-    h.state = 'idle'; const s = h.status();
-    const result = await h.recover({ action: 'retry_read', context: s.context, profileKey: s.profile?.key ?? null });
-    assert.equal(result.status, 200); assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+    assert.equal(h.status().held, null, 'setup availability is not a recovery pause');
+    assert.equal(h.status().startup.reason, setup === 'busy' ? 'enable_only_while_idle' : 'startup_context_changed');
+    assert.equal(h.status().canRetryRead, false);
+    const s = h.status();
+    assert.equal((await h.recover({ action: 'retry_read', context: s.context, profileKey: s.profile?.key ?? null })).status, 409);
+    h.state = 'idle';
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
     assert.equal(h.posts.length, 0);
   } finally { h.plugin.onUnload(); }
 });
@@ -1650,13 +1671,17 @@ test('workflow changes invalidate in-flight analysis and cannot apply it to the 
 });
 
 test('unsupported models, unsafe enable and corrupt storage fail closed', async () => {
-  for (const [change, reason] of [[h => { h.machine.model = 'Bengle'; }, 'unsupported_machine'],
-    [h => { h.state = 'espresso'; }, 'enable_only_while_idle'], [h => { h.current = 2.1; }, 'unsupported_live_multiplier']]) {
+  for (const [change, reason, kind] of [[h => { h.machine.model = 'Bengle'; }, 'unsupported_machine', 'held'],
+    [h => { h.state = 'espresso'; }, 'enable_only_while_idle', 'startup'], [h => { h.current = 2.1; }, 'unsupported_live_multiplier', 'held']]) {
     const h = harness(); change(h); await h.start(); await h.store();
-    assert.equal(h.status().held, reason); assert.equal(h.posts.length, 0); assert.equal(h.status().ready, false);
+    const s = h.status();
+    assert.equal(kind === 'startup' ? s.startup.reason : s.held, reason);
+    assert.equal(h.posts.length, 0); assert.equal(s.ready, false);
+    h.plugin.onUnload();
   }
   const corrupt = harness({ saved: { version: 1, machines: {} } }); await corrupt.start();
   assert.equal(corrupt.status().held, 'invalid_saved_state');
+  corrupt.plugin.onUnload();
 });
 
 test('wrong shot provenance, unknown final step and out-of-range fit do not write', async () => {
@@ -1830,7 +1855,7 @@ test('a delayed pre-start shot cannot teach Automatic even when the history was 
   const h = harness(); h.history = []; await h.start();
   assert.equal(h.stored().machines['s:' + serial].highWater, -1, 'no recorded history to fence against yet');
   h.current = 1.4;
-  const startedAt = Date.now();
+  const startedAt = h.clock.now;
   assert.equal((await h.mode('auto')).status, 200);
   const writes = h.posts.length, cutoff = h.stored().machines['s:' + serial].recoveryCutoff;
   // Recorded a minute before the explicit start, and its event only arrives afterwards.
@@ -3282,19 +3307,33 @@ for (const [action, pause] of [
     assert.equal((await h.mode('manual', 2)).status, 503, 'the outside change pauses the plugin');
     assert.equal(h.status().held, 'external_change_detected');
   }],
-  ['retry_read', async h => { assert.equal(h.status().held, 'enable_only_while_idle'); }],
+  // The runtime lost-connection pause is the remaining retry_read case: an exhausted startup is no longer a pause, it
+  // resumes by itself, so it cannot be the pause a no-intent resume is routed through.
+  ['retry_read', async (h, clock) => {
+    h.state = 'idle';
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(h.status().ready, true, 'the replacement finishes its own startup first');
+    h.connection = 'disconnected';
+    clock.tick(3000);
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(h.status().held, 'no_current_machine');
+    h.connection = 'connected';
+  }],
 ]) {
   test(`a ${action} resume never replaces a retained audit when the intent is gone`, async () => {
     const { saved, filter } = await preparedReload('auto');
     const prepared = structuredClone(saved);
     prepared.pending = null; // the retained attempt survived, its intent did not
-    const h = harness({ saved: prepared });
+    const clock = controlledClock();
+    const h = harness({ saved: prepared, clock });
     h.current = 1; h.workflow = { profile: structuredClone(filter) };
     if (action === 'retry_read') h.state = 'espresso';
     await h.start();
     try {
-      h.state = 'idle';
-      await pause(h);
+      if (action === 'accept_current') h.state = 'idle';
+      await pause(h, clock);
       const review = (await h.view()).recovery;
       if (action === 'accept_current') assert.equal(review.action, 'accept_current', 'the review has no intent to work from');
       const before = h.stored(), writes = h.writes.length, posted = h.posts.length;
@@ -3443,7 +3482,7 @@ test('shots stored while paused are explicitly skipped and cannot replay into wr
   const { h, filter, dflow } = await crossProfileHold({ emptyHistory: true });
   try {
     const heldShot = shot('held', 1.7, 2), machine = 's:' + serial;
-    heldShot.timestamp = new Date(Date.now() - 60000).toISOString();
+    heldShot.timestamp = new Date(h.clock.now - 60000).toISOString();
     retargetShot(heldShot, filter); // the shot belongs to the paused profile A
     h.shots.push(heldShot);
     const before = h.stored(), posted = h.posts.length;
@@ -3875,7 +3914,7 @@ test('a recovery aborted during the completion acknowledgement keeps the pause a
     assert.equal(h.stored().lastRecovery.status, 'prepared');
     assert.equal(h.posts.length, posted, 'ISSUE8_ABORTED_RECOVERY: no calibration command');
     await injected;
-    const restart = harness({ saved: h.stored(), shots: h.shots });
+    const restart = harness({ saved: h.stored(), shots: h.shots, clock: h.clock });
     restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
     try {
       assert.ok(restart.status().held, 'ISSUE8_ABORTED_RECOVERY: a restart of the aborted state stays paused');
@@ -3987,7 +4026,7 @@ test('a resume whose exclusion cannot be written keeps the pause and the retaine
     assert.ok(h.stored().pending, 'ISSUE8_EXCLUSION_WRITE_FAILURE: the retained intent stays durable');
     assert.equal(h.posts.length, posted, 'ISSUE8_EXCLUSION_WRITE_FAILURE: no calibration command');
     await injected;
-    const restart = harness({ saved: h.stored(), shots: h.shots });
+    const restart = harness({ saved: h.stored(), shots: h.shots, clock: h.clock });
     restart.current = 1; restart.workflow = structuredClone(h.workflow); await restart.start();
     try {
       assert.equal(restart.status().held, 'unresolved_write_intent', 'ISSUE8_EXCLUSION_WRITE_FAILURE: fail closed');
@@ -4013,10 +4052,15 @@ function injectDuringPostAckRead(h, id) {
 // A pause that ends without a retained intent, for the two actions that resume one.
 async function resumePause(action) {
   if (action === 'retry_read') {
-    const h = harness(); h.state = 'espresso';
+    // A runtime lost-connection pause: an interrupted startup resumes by itself and is no longer a pause.
+    const clock = controlledClock(), h = harness({ clock });
     await h.start();
-    assert.equal(h.status().held, 'enable_only_while_idle');
-    h.state = 'idle';
+    h.connection = 'disconnected';
+    clock.tick(3000);
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(h.status().held, 'no_current_machine');
+    h.connection = 'connected';
     return h;
   }
   const h = harness();
@@ -4176,22 +4220,25 @@ test('a deprecated ExpectedSerial value neither blocks nor authorizes the detect
 });
 
 test('absent, invalid, zero or unsupported identity leaves calibration inactive with no command', async () => {
-  for (const [label, machine, reason] of [
-    ['missing fields', {}, 'read_failed:/machine/info'],
-    ['missing serial', { model: 'DE1Pro' }, 'read_failed:/machine/info'],
-    ['missing model', { serialNumber: serial }, 'read_failed:/machine/info'],
-    ['zero serial', { model: 'DE1Pro', serialNumber: '0' }, 'invalid_machine_identity'],
-    ['non-string serial', { model: 'DE1Pro', serialNumber: 12 }, 'read_failed:/machine/info'],
-    ['unsupported model', { model: 'Bengle', serialNumber: serial }, 'unsupported_machine'],
+  for (const [label, machine, reason, kind] of [
+    ['missing fields', {}, 'read_failed:/machine/info', 'startup'],
+    ['missing serial', { model: 'DE1Pro' }, 'read_failed:/machine/info', 'startup'],
+    ['missing model', { serialNumber: serial }, 'read_failed:/machine/info', 'startup'],
+    ['zero serial', { model: 'DE1Pro', serialNumber: '0' }, 'invalid_machine_identity', 'held'],
+    ['non-string serial', { model: 'DE1Pro', serialNumber: 12 }, 'read_failed:/machine/info', 'startup'],
+    ['unsupported model', { model: 'Bengle', serialNumber: serial }, 'unsupported_machine', 'held'],
   ]) {
     const h = harness(); h.machine = machine;
     await h.start();
-    assert.equal(h.status().held, reason, label);
-    assert.equal(h.status().ready, false, label);
-    assert.equal(h.status().target, null, label);
+    const s = h.status();
+    // An unreadable identity is retried as availability; a malformed or unsupported one still fails closed for review.
+    assert.equal(kind === 'startup' ? s.startup.reason : s.held, reason, label);
+    assert.equal(s.ready, false, label);
+    assert.equal(s.target, null, label);
     assert.equal(h.writes.length, 0, label);
     await h.store();
     assert.equal(h.posts.length, 0, label);
+    h.plugin.onUnload();
   }
 });
 
@@ -4199,30 +4246,35 @@ test('historical shot identity is never a fallback binding source', async () => 
   const h = harness({ shots: [shot()] });
   h.machine = {};
   await h.start(); await h.store();
-  assert.equal(h.status().held, 'read_failed:/machine/info');
+  assert.equal(h.status().startup.reason, 'read_failed:/machine/info');
   assert.equal(h.status().target, null);
   assert.equal(h.posts.length, 0);
   assert.equal(h.writes.length, 0, 'no ledger record is created for an unidentified machine');
+  h.plugin.onUnload();
 });
 
 test('the machine inventory must show exactly one connected, available machine', async () => {
-  for (const [label, devices, reason] of [
-    ['no machine entry', [{ name: 'Scale', id: 'scale-1', type: 'scale', state: 'connected', available: true }], 'no_current_machine'],
-    ['disconnected machine', [machineEntry(serial, { state: 'disconnected', available: false })], 'no_current_machine'],
-    ['discovered but not connected', [machineEntry(serial, { state: 'discovered' })], 'no_current_machine'],
-    ['connected but unavailable', [machineEntry(serial, { available: false })], 'no_current_machine'],
-    ['two connected machines', [machineEntry(serial), machineEntry(secondSerial)], 'ambiguous_current_machine'],
-    ['connecting selection', [machineEntry(serial, { state: 'connecting' })], 'machine_connection_uncertain'],
-    ['disconnecting selection', [machineEntry(serial), machineEntry(secondSerial, { state: 'disconnecting' })], 'machine_connection_uncertain'],
-    ['malformed entry', [{ type: 'machine', state: 'connected', available: true }], 'machine_inventory_invalid'],
-    ['unknown state', [machineEntry(serial, { state: 'sideways' })], 'machine_inventory_invalid'],
+  for (const [label, devices, reason, kind] of [
+    ['no machine entry', [{ name: 'Scale', id: 'scale-1', type: 'scale', state: 'connected', available: true }], 'no_current_machine', 'startup'],
+    ['disconnected machine', [machineEntry(serial, { state: 'disconnected', available: false })], 'no_current_machine', 'startup'],
+    ['discovered but not connected', [machineEntry(serial, { state: 'discovered' })], 'no_current_machine', 'startup'],
+    ['connected but unavailable', [machineEntry(serial, { available: false })], 'no_current_machine', 'startup'],
+    ['two connected machines', [machineEntry(serial), machineEntry(secondSerial)], 'ambiguous_current_machine', 'held'],
+    ['connecting selection', [machineEntry(serial, { state: 'connecting' })], 'machine_connection_uncertain', 'startup'],
+    ['disconnecting selection', [machineEntry(serial), machineEntry(secondSerial, { state: 'disconnecting' })], 'machine_connection_uncertain', 'startup'],
+    ['malformed entry', [{ type: 'machine', state: 'connected', available: true }], 'machine_inventory_invalid', 'startup'],
+    ['unknown state', [machineEntry(serial, { state: 'sideways' })], 'machine_inventory_invalid', 'startup'],
   ]) {
     const h = harness(); h.devices = devices;
     await h.start(); await h.store();
-    assert.equal(h.status().held, reason, label);
-    assert.equal(h.status().ready, false, label);
-    assert.equal(h.status().target, null, label);
+    const s = h.status();
+    // A missing, transitional or malformed inventory is availability; two connected machines stay an explicit target
+    // ambiguity that fails closed instead of guessing one.
+    assert.equal(kind === 'startup' ? s.startup.reason : s.held, reason, label);
+    assert.equal(s.ready, false, label);
+    assert.equal(s.target, null, label);
     assert.equal(h.posts.length, 0, label);
+    h.plugin.onUnload();
   }
 });
 
@@ -4301,17 +4353,21 @@ test('a retained unresolved intent is never cleared, moved or resent by an autom
   h.plugin.onUnload();
 });
 
-test('a disconnected machine stays inactive until Check again re-detects it, with no command', async () => {
+test('a disconnected machine at startup is re-detected automatically, with no command and no Check again', async () => {
   const h = harness(); h.connection = 'disconnected';
   await h.start();
-  assert.equal(h.status().held, 'no_current_machine');
+  assert.equal(h.status().held, null);
+  assert.equal(h.status().startup.reason, 'no_current_machine');
+  assert.equal(h.status().canRetryRead, false);
   assert.equal(h.status().target, null);
   h.connection = 'connected';
   const before = h.status();
-  const result = await h.recover({ action: 'retry_read', context: before.context, profileKey: before.profile?.key ?? null });
-  assert.equal(result.status, 200);
-  assert.equal(JSON.parse(result.body).calibrationCommandSent, false);
+  assert.equal((await h.recover({ action: 'retry_read', context: before.context, profileKey: before.profile?.key ?? null })).status, 409,
+    'an unavailable machine is not a paused one, so there is nothing to confirm');
+  await h.event('stateUpdate', {});
+  await h.settle();
   assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
+  assert.equal(h.status().startup, null);
   assert.deepEqual(h.status().target, { model: 'DE1Pro', serial });
   assert.equal(h.posts.length, 0);
   h.plugin.onUnload();
@@ -4400,7 +4456,7 @@ test('an idle switch with an unchanged profile is observed and bound without a m
     clock.tick(3000);
     h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
     h.current = 1.02;
-    h.shots = [shotAt('b-first', secondSerial, 1.6, 2)];
+    h.shots = [shotAt('b-first', secondSerial, 1.6, 4)];
     await h.event('stateUpdate', {});
     await h.settle();
     const switched = h.status();
@@ -4454,7 +4510,7 @@ test('a burst of idle events observes once per cooldown and never overlaps a run
     assert.deepEqual(reads(h, mark), snapshotPaths, 'an event that arrives mid-observation starts no second snapshot');
   } finally { h.plugin.onUnload(); }
   // A write awaiting its storage acknowledgement is never interleaved by an idle event.
-  const acked = harness({ clock, shots: [shot('acked', 1.45, 2)] });
+  const acked = harness({ clock: controlledClock(), shots: [shot('acked', 1.45, 2)] });
   try {
     await acked.start();
     let hold = true;
@@ -4543,7 +4599,10 @@ test('a controller inventory read failure stops the skin and the served panel pr
     assert.equal(served.target, null);
     assert.equal(served.targetText, 'No current DE1 detected');
     assert.equal(served.lastDetected, null, 'the controller has no bound machine left to label as last seen');
-    assert.match(served.notice, /Cannot read the connected DE1/);
+    // The controller is paused on that read failure, so the pause guidance (which is also a read-failure message and
+    // asks for Check again) takes precedence over the panel's own notice; either way the value is not presented.
+    assert.match(served.notice, /could not be read/i);
+    assert.match(served.notice, /Check again/i);
     assert.equal(served.canSetMode, false);
   } finally { h.plugin.onUnload(); }
 });
@@ -5106,8 +5165,7 @@ for (const [kind, hold] of [['persistThenThrow', 'storage_write_failed'], ['lost
       assert.equal(h.status().held, hold, 'STORAGE_AUTHORITY_SWITCH: a machine change demoted the storage pause');
       h.machine.serialNumber = serial;
       // A fitted shot after the host is healthy again is skipped, never learned from, applied or persisted.
-      const fitted = shot('after-uncertain', 1.6, 3);
-      fitted.timestamp = '2099-01-01T00:00:00.000001';
+      const fitted = shot('after-uncertain', 1.6, 3); // 12:00:03Z: after readiness, excluded only by the pause
       h.shots.push(fitted); await h.store('after-uncertain');
       assert.equal(h.posts.length, posted, 'STORAGE_AUTHORITY_SHOT: a shot resumed over an unknown durable outcome');
       assert.equal(h.writes.length, writes); assert.deepEqual(h.stored(), written);
@@ -5136,8 +5194,7 @@ for (const [kind, hold] of [['persistThenThrow', 'storage_write_failed'], ['lost
 // zero-command assertion in the rows above is never vacuous.
 test('the fitted shot used above is learned from and applied once when nothing is uncertain', async () => {
   const h = harness(); await h.start();
-  const fitted = shot('after-uncertain', 1.6, 3);
-  fitted.timestamp = '2099-01-01T00:00:00.000001';
+  const fitted = shot('after-uncertain', 1.6, 3); // 12:00:03Z: genuinely after readiness
   h.shots.push(fitted); await h.store('after-uncertain');
   assert.equal(h.posts.length, 1, 'STORAGE_AUTHORITY_CONTROL: the fitted shot must really write when nothing is uncertain');
   assert.equal(h.posts[0].flowMultiplier, Math.round(fitFlowZeroLag(fitted).multiplier * 1000) / 1000);

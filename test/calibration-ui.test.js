@@ -86,6 +86,32 @@ test('late card read cannot overwrite a newer writer observation; unload ignores
   assert.equal(h.pushes.length, count);
 });
 
+test('a startup wait reads as an automatic wait, never as a recovery or a Check again prompt', async () => {
+  const h = harness();
+  h.ui.observe(h.info, .881);
+  h.state.ready = false;
+  h.state.canSetMode = false; h.state.canRetryRead = false;
+  h.state.startup = { reason: 'enable_only_while_idle', attempts: 2, automatic: true };
+  h.state.shotsSkippedWhilePaused = { active: true, count: 1, lastShotId: 'during', lastAt: '2026-11-26T12:00:02Z' };
+  const m = await h.model();
+  assert.match(m.mode, /automatically/i);
+  assert.match(m.notice, /starts automatically/i);
+  assert.match(m.notice, /1 shot has been skipped/);
+  assert.doesNotMatch(m.notice, /paused|Check again/i, 'an update wait is not a pause and asks for nothing');
+  assert.match(m.controlsHelp, /No setting change is needed/);
+  assert.equal(m.supportCode, 'enable_only_while_idle');
+  assert.equal(m.recovery, null, 'no recovery review is offered for ordinary startup availability');
+  assert.equal(m.canRetryRead, false);
+  assert.equal(m.canSetMode, false);
+  assert.equal(m.automatic, false);
+  // The same panel still reports a genuine recovery pause, which does ask for a decision.
+  h.state.startup = null; h.state.ready = true; h.state.held = 'unresolved_write_intent';
+  h.state.shotsSkippedWhilePaused = { active: true, count: 0, lastShotId: null, lastAt: null };
+  const paused = await h.model();
+  assert.equal(paused.mode, 'Calibration paused');
+  assert.match(paused.notice, /paused/i);
+});
+
 test('UI states distinguish off, pending and held; HTTP write methods have no effects', async () => {
   const h = harness();
   for (const endpoint of ['skin', 'ui', 'view']) {
@@ -765,4 +791,35 @@ test('the optional legacy panel never offers an unbound choice and sends the nam
     profileKey: 'filter3', profileHash: 'profile:0123456789abcdef0123' }]);
   assert.equal(b.commands.length, 0);
   assert.match(e['action-message'].textContent, /Automatic selected for Filter 3\. No calibration change was sent\./);
+});
+
+test('an unreadable machine during an automatic startup wait still gives automatic guidance, not Check again', async () => {
+  // The panel's own bracket read keeps failing (the value stays unavailable), and the controller is waiting for a safe
+  // startup. The notice must describe the automatic wait, not send the operator to Check again for an ordinary
+  // disconnection/connecting/read failure. Only a genuine safety pause keeps its own recovery guidance.
+  const h = harness();
+  h.ui.observe(h.info, .881);
+  h.state.ready = false;
+  h.state.canSetMode = false; h.state.canRetryRead = false;
+  h.state.startup = { reason: 'read_failed:/machine/info', attempts: 3, automatic: true };
+  for (const failure of ['offline', 'invalid_reading', 'machine_changed']) {
+    h.fail = true;
+    if (failure !== 'offline') h.hook = () => { throw new Error(failure); };
+    const m = await h.model();
+    assert.equal(m.value, null, failure + ': the value stays unavailable');
+    assert.equal(m.error !== null, true, failure + ': the read failure is still reported');
+    assert.match(m.mode, /automatically/i);
+    assert.match(m.notice, /automatically|by itself/i, failure + ': automatic startup guidance is shown');
+    assert.doesNotMatch(m.notice, /tap Check again/i, failure + ': no operator retry is demanded for startup');
+    assert.equal(m.canRetryRead, false, failure);
+    h.hook = null;
+  }
+  // A genuine safety pause is unchanged: its own guidance wins over the automatic wait copy.
+  h.fail = true;
+  h.state.startup = null; h.state.held = 'external_change_detected';
+  h.state.shotsSkippedWhilePaused = { active: true, count: 0, lastShotId: null, lastAt: null };
+  const paused = await h.model();
+  assert.equal(paused.mode, 'Calibration paused');
+  assert.match(paused.notice, /changed outside this plugin/i, 'the safety-pause guidance is preserved');
+  assert.doesNotMatch(paused.notice, /automatically/i);
 });

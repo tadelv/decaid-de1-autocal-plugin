@@ -18,8 +18,6 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       wrong_machine: 'Reconnect the DE1 that holds the paused change before continuing.',
       external_change_detected: 'The value was changed outside this plugin. Check it before continuing.',
       calibration_value_review_required: 'The current value differs from the saved calibration. Review it below to resume.',
-      enable_only_while_idle: 'Wait until your machine is idle, then tap Check again.',
-      startup_context_changed: 'The machine or profile changed during setup. Check both, then tap Check again.',
       unsupported_live_multiplier: 'The machine value is outside the supported range.',
       unresolved_write_intent: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
       write_outcome_unresolved: 'The last change remains paused. Tap Check again to review recovery; do not resend it.',
@@ -31,6 +29,21 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read. Check its connection, then tap Check again to resume.';
     if (String(reason).indexOf('storage_') === 0 || reason === 'invalid_saved_state') return 'The saved settings could not be safely loaded, saved or confirmed, so calibration stays paused. Restart Decaid so the plugin re-reads them; no calibration change was sent.';
     return 'Calibration needs attention. Check the support code below before continuing.';
+  }
+  // A replacement instance that is still waiting for the machine says so as an automatic wait. It never asks the
+  // operator to change a setting, reopen the panel or retry: the update already preserved everything it needs.
+  function startupMessage(reason) {
+    var messages = {
+      enable_only_while_idle: 'Calibration starts automatically as soon as the machine is idle. The update kept your settings.',
+      startup_context_changed: 'The machine or profile changed while this update was starting. Calibration keeps checking automatically; nothing was sent.',
+      machine_connection_uncertain: 'The DE1 connection is still settling. Calibration starts automatically once the machine is ready.',
+      no_current_machine: 'No current DE1 can be read yet. Calibration starts automatically once a supported DE1 is connected and idle.',
+      machine_inventory_invalid: 'The connected machines could not be read safely yet. Calibration keeps checking automatically.',
+      machine_inventory_unavailable: 'The connected machines could not be read yet. Calibration keeps checking automatically.'
+    };
+    if (typeof messages[reason] === 'string') return messages[reason];
+    if (String(reason).indexOf('read_failed:') === 0) return 'The machine could not be read yet. Calibration keeps checking automatically; no action is needed.';
+    return 'Calibration is waiting for a safe startup. It continues automatically when the machine is ready.';
   }
   function resultMessage(reason) {
     var messages = {
@@ -97,8 +110,10 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     var compatibility = profile && profile.compatibility === 'name' ? 'name' : null;
     var identity = s.identity || null;
     var skipped = s.shotsSkippedWhilePaused || { active: !!s.held, count: 0, lastShotId: null, lastAt: null };
+    var startup = s.startup || null;
     var remembered = profile && typeof profile.rememberedManual === 'number' ? profile.rememberedManual : null;
     var mode = s.held ? 'Calibration paused' : s.stopped ? 'Calibration stopped' : !s.enabled ? 'Calibration is off'
+      : startup ? 'Waiting for a safe startup — resumes automatically'
       : !s.ready ? 'Connecting to your machine…' : s.unresolvedIntent ? 'Checking the last change…'
       : s.pending ? (manual ? 'Manual ×' + profile.manualValue.toFixed(3) + ' saved — not applied yet' : 'Waiting for the machine to be idle')
       : manual && profile.awaitingApply ? 'Manual ×' + profile.manualValue.toFixed(3) + ' saved — not applied yet'
@@ -121,6 +136,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         ' is not verified now. Check its connection, then tap Check again.'
       : 'No current DE1 detected. Connect a supported DE1, then tap Check again.';
     var help = !s.enabled ? 'Turn on Enable flow calibration in the plugin settings to edit values.'
+      : startup ? 'Calibration starts automatically once the machine is idle. No setting change is needed.'
       : s.held ? (identity && identity.available === false ? 'Update Decaid, then tap Check again.' : 'Check the pause message before changing calibration.')
       : !s.ready || s.stopped ? (detected ? 'Wait until the detected DE1 is connected and calibration is ready.' : unknown)
       : unavailable || !number(value) ? (detected ? 'Check the machine connection, then tap Check again.'
@@ -129,10 +145,18 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       : 'Auto starts from the value your machine shows now, then uses new shots.' +
         (compatibility ? ' Name-based compatibility mode matches this profile by its exact name.' : '') +
         (!manual && remembered !== null ? ' Saved Manual ×' + remembered.toFixed(3) + ' is kept for when you choose it.' : '');
-    var notice = unavailable ? noticeMessage(unavailable)
-      : s.held ? pauseMessage(s.held) + (skipped.count
+    // Guidance precedence: a genuine safety pause owns its own recovery copy; an automatic startup wait explains itself
+    // even while this panel's own read keeps failing (an ordinary disconnection, connecting state or read failure is
+    // exactly what the wait is for) -- the value stays unavailable either way. Only then does a plain read failure speak
+    // for itself.
+    var notice = s.held ? pauseMessage(s.held) + (skipped.count
         ? ' Shots are not being evaluated while calibration is paused; ' + skipped.count + ' shot' + (skipped.count === 1 ? ' has' : 's have') + ' been skipped.'
         : ' Shots are not being evaluated while calibration is paused.')
+      : startup ? startupMessage(startup.reason) +
+        (unavailable ? ' The machine is not readable right now.' : '') + (skipped.count
+        ? ' Shots are not evaluated until then; ' + skipped.count + ' shot' + (skipped.count === 1 ? ' has' : 's have') + ' been skipped. Nothing was sent to the machine.'
+        : ' Nothing was sent to the machine.')
+      : unavailable ? noticeMessage(unavailable)
       : outside ? 'The value on your machine was changed outside this plugin.' : '';
     if (compatibility && !notice) {
       notice = 'Name-based compatibility mode: this Decaid version does not report a profile content hash, so the plugin ' +
@@ -157,7 +181,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       lastApplied: applied ? applied.applied : null, appliedAt: applied ? applied.at : null,
       latestResult: decisions.length ? decisions[0].reason : null,
       resultText: resultMessage(decisions.length ? decisions[0].reason : null),
-      supportCode: unavailable || s.held || (decisions.length ? decisions[0].reason : null) };
+      supportCode: s.held || (startup ? startup.reason : null) || unavailable || (decisions.length ? decisions[0].reason : null) };
   }
   function changed(reason) {
     if (closed) return;
