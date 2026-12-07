@@ -2,9 +2,11 @@
 
 A [Decaid](https://decentespresso.com/docs/how_to_install_skins_or_plugins_on_decaid) plugin for a Decent DE1. It brings the displayed scale weight-flow and machine water-flow lines closer by adjusting the machine's **flow-estimate multiplier** between shots, and it can keep one multiplier per profile that you choose by hand.
 
-**It changes the machine's calibration, which can affect flow-controlled extraction — not only the chart.** Use it between shots with the machine idle, and wait for each change to finish before starting the next shot. Its checks cannot cancel a change already queued by Decaid. Current version: **2.0.4**.
+**It changes the machine's calibration, which can affect flow-controlled extraction — not only the chart.** Use it between shots with the machine idle, and wait for each change to finish before starting the next shot. Its checks cannot cancel a change already queued by Decaid. Source/package version: **2.1.0**.
 
-New here? Start at [Installation and setup](#installation-and-setup). The [2.0.4 release record](docs/RELEASE-2.0.4.md) is the original, pre-discovery release record; current setup is governed by this README and the [UI details](docs/UI.md). The technical sections below are for the parts you only need once something looks wrong.
+**Source is not a published release.** This README describes 2.1.0. Check [published releases](https://github.com/tadelv/decaid-de1-autocal-plugin/releases/latest) and that version's release notes before installing; Git installation fetches the latest published release, not this source branch.
+
+New here? Start at [Installation and setup](#installation-and-setup). Updating from 2.0.x? Read the [2.1.0 upgrade and release notes](docs/RELEASE-2.1.0.md) before updating: machine selection and Manual matching have changed. The [2.0.4 release record](docs/RELEASE-2.0.4.md) is historical; current source setup is governed by this README and the [UI details](docs/UI.md).
 
 ## Installation and setup
 
@@ -72,7 +74,7 @@ Auto is per profile: the plugin records a multiplier for each profile it saw a u
 ### Other ways to install, and to update
 
 - **Updates:** keep using the same Git source. Decaid's plugin update check installs a newer release into the existing `auto-flow-cal.reaplugin` installation — you do not need to remove anything first. After an update, **close and reopen the calibration panel** so the new panel is loaded, then re-check the plugin settings.
-- **ZIP alternative (secondary route):** download the release's `auto-flow-cal-v2.0.4.zip` and install it with Decaid's "install plugin" → ZIP-file option, following the [official Decaid instructions](https://decentespresso.com/docs/how_to_install_skins_or_plugins_on_decaid). No npm, build step or dependencies are needed on the tablet.
+- **ZIP alternative (secondary route):** download the `auto-flow-cal-v<version>.zip` asset from the [published release](https://github.com/tadelv/decaid-de1-autocal-plugin/releases/latest) you want to install, and use Decaid's "install plugin" → ZIP-file option, following the [official Decaid instructions](https://decentespresso.com/docs/how_to_install_skins_or_plugins_on_decaid). No npm, build step or dependencies are needed on the tablet.
 - **Reinstalling is not a reset.** Saved calibration records live in the plugin's own storage (`calibration-v2`) and a reinstall does **not** guarantee that they are cleared. Do not reinstall to "fix" a pause.
 
 ## Manual and Auto in detail
@@ -85,7 +87,7 @@ Manual choices are keyed by the host-computed content hash per DE1, or by the ex
 
 ### Host identity: content hash, or name-based compatibility mode
 
-The exact profile content hash (`workflow.profileHash`) is an **enhancement, not a hard install dependency**. When Decaid reports it — the additive top-level field in the Decaid build under review — Manual ownership follows the exact profile content. When an older Decaid build genuinely omits the field, the plugin keeps working in **Name-based compatibility mode**: Automatic, learning, Manual recall and new Manual choices all continue, matched by the DE1 plus the exact profile name, exactly as the pre-hash plugin did. The panel says **Name-based compatibility mode**: the exact profile title it is matching appears on the panel's own profile line, and More details labels the matching as name-based by exact profile name rather than as an exact content version, so the weaker identity is never presented as the exact content version.
+The exact profile content hash (`workflow.profileHash`) is an **enhancement, not a hard install dependency**. When the running Decaid build reports it — the additive top-level field introduced by [Decaid PR #1330](https://github.com/decentespresso/decaid/pull/1330) — Manual ownership follows the exact profile content. That host change has merged; this does not establish a minimum released Decaid version or mean it is installed on your tablet. When an older Decaid build genuinely omits the field, the plugin keeps working in **Name-based compatibility mode**: Automatic, learning, Manual recall and new Manual choices all continue, matched by the DE1 plus the exact profile name, exactly as the pre-hash plugin did. The panel says **Name-based compatibility mode**: the exact profile title it is matching appears on the panel's own profile line, and More details labels the matching as name-based by exact profile name rather than as an exact content version, so the weaker identity is never presented as the exact content version.
 
 Compatibility mode is intentionally weaker, and it is **not** content identity:
 
@@ -203,7 +205,7 @@ npm run fit:offline -- --v2          # current zero-lag fitter, offline sanitize
 
 Current controller and UI tests run against the real compiled bundle. Frozen 1.4 code lives under `test/legacy/` only, with explicitly named legacy tests and `tools/legacy-why-skip.js` for historical diagnostics; it is not bundled. Sanitized real-shot fixtures contain no machine identity or personal shot metadata. The separate historical [observer](observer/README.md) remains research tooling, not a second calibration writer.
 
-Release tags must match the manifest (`v2.0.4`). The workflow prepares **drafts only**; publication requires operator approval. [2.0.4 release record and validation limits](docs/RELEASE-2.0.4.md) is the original, pre-discovery record and keeps its serial-pin setup text; the detected-target setup described here and in the UI notes is the current one. The [2.0.3 notes](docs/RELEASE-2.0.3.md), the [2.0.2 recovery notes](docs/RELEASE-2.0.2.md) and the earlier [2.0.1 hotfix notes](docs/RELEASE-2.0.1.md) remain historical. [Recorded supervised-trial evidence](docs/trial-results.md).
+An operator-authorized release tag must match the manifest version with an optional `v` prefix (`v2.1.0` for this source). Preparing or merging a release PR does not authorize that tag. The workflow prepares **drafts only**; publication requires separate operator approval. [2.0.4 release record and validation limits](docs/RELEASE-2.0.4.md) is the original, pre-discovery record and keeps its serial-pin setup text; the detected-target setup described here and in the UI notes is the current one. The [2.0.3 notes](docs/RELEASE-2.0.3.md), the [2.0.2 recovery notes](docs/RELEASE-2.0.2.md) and the earlier [2.0.1 hotfix notes](docs/RELEASE-2.0.1.md) remain historical. [Recorded supervised-trial evidence](docs/trial-results.md).
 
 The earlier Design and Implementation Plan describe 1.x and remain historical references. The current behavior and limitations are documented here, in the UI notes and regression tests.
 
