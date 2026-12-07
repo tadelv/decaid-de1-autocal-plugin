@@ -989,7 +989,8 @@ function createPlugin(host) {
   }
   function hold(reason) {
     if (!outranks(reason)) return false;
-    if (!held) skippedShots = { count: 0, lastShotId: null, lastAt: null, ids: [] };
+    // The display starts a new pause episode, but unready skips still need an acknowledged exclusion to reach readiness.
+    if (!held) skippedShots = { count: 0, lastShotId: null, lastAt: null, ids: skippedShots.ids };
     // A real pause owns this instance from here on: an availability wait must not keep a recheck pending behind it.
     if (startup) { clearTimeout(startupTimer); startupTimer = null; clearTimeout(startupTrailing); startupTrailing = null; startupDirty = false; startupWaiter = null; startup = null; }
     held = reason; pending = null; note(reason); return true;
@@ -1495,6 +1496,7 @@ function createPlugin(host) {
     // The readiness instant itself. It is kept in memory rather than written again: a later instance's arm fence is
     // after it, so a restart cannot reopen the window it closes.
     m.recoveryCutoff = Math.max(m.recoveryCutoff, Date.now());
+    skippedShots.ids = []; // The current machine's last acknowledged snapshot carries every reported skip.
     ready = true;
     clearStartup();
     note('armed_for_new_shots', { serial: s.serial, model: s.model, current: s.value, profileHash: s.hash, queuedWriteProtection: 'best_effort_only' });
@@ -1893,7 +1895,7 @@ function createPlugin(host) {
         // A retry after a host upgrade still fails closed when the hash is not reported: that alone is unresolvable.
         var issue = identityIssue({ serial: s.serial, hash: s.hash, key: s.key, title: s.title });
         if (issue && !issue.available) { holdIdentity(issue); }
-        else held = null;
+        else { skippedShots.ids = []; held = null; }
         note(accept ? 'recovered_' + reviewed.mode : 'reads_resumed', { profile: s.title, value: s.value,
           profileHash: s.hash, identity: issue ? issue.reason : null, calibrationCommandSent: false });
         code = 200; result = { saved: true, profile: s.title, mode: accept ? reviewed.mode : manual === undefined ? 'auto' : 'manual',
@@ -2103,6 +2105,7 @@ function createPlugin(host) {
       }
       db = completed;
       pending = null; recovery = null; activeKey = s.key; activeTitle = s.title; activeHash = s.hash;
+      skippedShots.ids = [];
       ready = true; held = null; generation++;
       note(reload ? 'recovered_' + mode : 'recovered_manual', { profile: s.title, value: s.value, mode: mode,
         command: originalIntent.command, calibrationCommandSent: false });
