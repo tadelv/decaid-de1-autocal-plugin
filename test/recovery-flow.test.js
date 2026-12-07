@@ -112,20 +112,36 @@ function open(h) {
   return Object.assign(page, { elements });
 }
 
-test('Check again on the generated page explicitly retries the controller after automatic reads are exhausted', { timeout: 8000 }, async () => {
+test('the generated page shows an automatic startup wait and never routes it through Check again', { timeout: 8000 }, async () => {
   const h = runtime(null); h.infoUnavailable = true;
   try {
-    await h.start(); assert.equal(h.status().held, 'read_failed:/machine/info');
-    h.infoUnavailable = false;
+    await h.start();
+    assert.equal(h.status().held, null, 'an unreadable machine during startup is availability, not a pause');
+    assert.equal(h.status().startup.reason, 'read_failed:/machine/info');
+    // The panel is opened while the machine is STILL unreadable: this is the case the operator actually sees, and its
+    // notice must explain the automatic wait rather than send them to Check again.
     const page = open(h); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(page.elements.value.textContent, '—', 'the value stays unavailable while the machine cannot be read');
+    assert.match(page.elements.mode.textContent, /automatically/i);
+    assert.match(page.elements.message.textContent, /automatically/i);
+    assert.match(page.elements.message.textContent, /not readable right now/i, 'the unreadable machine is still disclosed');
+    assert.doesNotMatch(page.elements.message.textContent, /Check again/, 'no operator retry is demanded for a startup wait');
+    assert.equal(page.elements['recovery-panel'].hidden, true, 'a startup wait is not a recovery review');
     assert.equal(h.status().ready, false, 'page polling must not secretly rearm calibration');
     assert.equal(page.recoveries.length, 0);
+    // Check again on the page sends no recovery request while only availability is missing.
     await page.elements.refresh.listeners.click();
-    assert.equal(page.recoveries.length, 1);
-    assert.equal(page.recoveries[0].action, 'retry_read');
-    assert.equal(h.status().ready, true); assert.equal(h.status().held, null);
-    assert.equal(h.posts.length, 0);
+    assert.equal(page.recoveries.length, 0);
+    h.infoUnavailable = false;
+    // The host's own machine event finishes the same startup: no page request, no operator action.
+    await h.event('stateUpdate');
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.status().ready, true);
+    assert.equal(h.status().held, null);
+    await page.elements.refresh.listeners.click();
     assert.match(page.elements.mode.textContent, /Automatic/);
+    assert.equal(page.recoveries.length, 0);
+    assert.equal(h.posts.length, 0);
   } finally { h.plugin.onUnload(); }
 });
 

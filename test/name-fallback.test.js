@@ -38,12 +38,18 @@ function controlledClock(start = Date.parse('2026-11-26T12:00:00.000Z')) {
 
 // The workflow the host answers with is exactly what a test set: no hash is added anywhere, so "field absent" stays an
 // absence an older host can really produce. `HOST_HASH` is used verbatim when a case wants a hash-capable host.
+//
+// Every instance runs on an explicit frozen clock on the fixture timeline, so the readiness fence and the retry windows
+// are deterministic: fixture shots are genuinely after readiness, nothing drifts with real elapsed time, and a test
+// that needs time to pass ticks `h.clock` itself. A restart or an upgrade in the same test passes the same clock, so
+// time never rewinds between instances.
 function harness(options = {}) {
   const calls = [], writes = [], posts = [];
   let plugin, stored = options.saved, acknowledged = options.saved;
+  const clock = options.clock || controlledClock();
   const h = { current: 1.13, state: 'idle', workflow: { profile: structuredClone(profile) },
     machine: { model: 'DE1Pro', serialNumber: serial }, connection: 'connected', shots: options.shots || [shot()],
-    history: [{ timestamp: '2026-11-26T12:00:00.000000' }], calls, writes, posts,
+    history: [{ timestamp: '2026-11-26T12:00:00.000000' }], clock, calls, writes, posts,
     failStorage: false, failStorageAt: null, persistThenThrow: false, storageAttempts: 0,
     holdAckWhere: null, heldAck: null, ackHook: null, hook: null, response: null,
     status: () => JSON.parse(plugin.__httpRequestHandler({ endpoint: 'status' }).body),
@@ -88,8 +94,10 @@ function harness(options = {}) {
     if (h.holdAckWhere && h.holdAckWhere(answer)) h.heldAck = () => queueMicrotask(fire);
     else queueMicrotask(fire);
   } };
-  plugin = vm.runInNewContext(payload.plugin + '\ncreatePlugin', {
-    ...(options.clock ? { Date: options.clock.Date } : {}),
+  // `source` allows a single mutated copy of the same bundle (used by the cutoff-discrimination proof below); every
+  // ordinary test runs the real compiled bundle.
+  plugin = vm.runInNewContext((options.source || payload.plugin) + '\ncreatePlugin', {
+    Date: clock.Date,
     setTimeout: (fn, delay) => setTimeout(fn, delay), clearTimeout,
     fetch: async (url, init = {}) => {
       calls.push({ url, method: init.method });
@@ -266,7 +274,6 @@ test('name compatibility keeps learning from new shots in Automatic and excludes
     await h.mode('manual', 2);
     const posted = h.posts.length;
     const manualShot = shot('manual-excluded', .7, 2);
-    manualShot.timestamp = '2099-01-01T00:00:00.000001';
     h.shots.push(manualShot);
     await h.store('manual-excluded');
     assert.equal(h.posts.length, posted, 'an active name Manual choice is never taught or overwritten');
@@ -275,7 +282,6 @@ test('name compatibility keeps learning from new shots in Automatic and excludes
     // Back in Automatic a genuinely new shot learns again.
     await h.mode('auto');
     const autoShot = shot('auto-again', 1.6, 3);
-    autoShot.timestamp = '2099-01-01T00:00:02.000001';
     h.shots.push(autoShot);
     await h.store('auto-again');
     assert.equal(h.posts.length, posted + 1, 'Automatic learning resumes after an explicit Auto start');
@@ -918,7 +924,6 @@ test('returning to a known Automatic name group recalls its own learned value', 
     await h.start();
     const aKey = h.status().profile.key;
     const learned = shot('learned', 1.45, 1);
-    learned.timestamp = '2099-01-01T00:00:00.000001';
     h.shots.push(learned);
     await h.store('learned');
     assert.ok(Math.abs(h.current - 1.45) < 0.002, 'A learned its own value');
@@ -979,7 +984,6 @@ test('a hash that appears while a name-mode learning plan is deferred blocks the
     await h.start();
     h.state = 'espresso'; // busy: the learning write is deferred and its authorization stays in memory
     const deferred = shot('deferred', 1.45, 1);
-    deferred.timestamp = '2099-01-01T00:00:00.000001';
     h.shots.push(deferred);
     await h.store('deferred');
     await h.settle();
@@ -987,6 +991,7 @@ test('a hash that appears while a name-mode learning plan is deferred blocks the
     assert.ok(h.status().pending, 'the authorization is retained in memory');
     h.workflow.profileHash = HOST_HASH; // no workflow event, so the generation does not move
     h.state = 'idle';
+    h.clock.tick(600); // the deferred retry window elapses, so the retry really runs
     await h.event('stateUpdate', {});
     await h.settle();
     assert.equal(h.posts.length, 0, 'the deferred dispatch stays bound to the name identity it was planned under');
@@ -1030,7 +1035,6 @@ test('name-mode Manual excludes a same-name shot whatever hash it carries, and A
     const before = structuredClone(machineRecord(manual.stored()).programs[key]);
     const posted = manual.posts.length;
     const historical = shot('hash-history', .7, 2);
-    historical.timestamp = '2099-01-01T00:00:00.000001';
     historical.workflow.profileHash = HOST_HASH;
     manual.shots.push(historical);
     await manual.store('hash-history');
@@ -1050,14 +1054,12 @@ test('name-mode Manual excludes a same-name shot whatever hash it carries, and A
   try {
     await auto.start();
     const hashless = shot('hashless', .8, 1);
-    hashless.timestamp = '2099-01-01T00:00:00.000001';
     auto.shots.push(hashless);
     await auto.store('hashless');
     assert.equal(auto.posts.length, 1, 'hashless history learns in name-mode Automatic');
     const key = auto.status().profile.key;
     assert.equal(machineRecord(auto.stored()).programs[key].applied, auto.posts[0].flowMultiplier);
     const bearing = shot('bearing', 1.6, 3);
-    bearing.timestamp = '2099-01-01T00:00:02.000001';
     bearing.workflow.profileHash = HOST_HASH;
     auto.shots.push(bearing);
     await auto.store('bearing');
@@ -1085,8 +1087,9 @@ async function hashManualRecord() {
 // A new-shot timestamp beyond anything the fixtures already fenced: eligible evidence, not replay. The shot carries the
 // stored hash; a shot hash is history, never proof that the live workflow reports one.
 function eligible(id, multiplier, second) {
+  // The fixture timestamp already sits after readiness on the frozen test clock (12:00:00Z), so eligibility never needs
+  // a far-future fixture.
   const next = shot(id, multiplier, second);
-  next.timestamp = '2099-01-01T00:00:0' + second + '.000001';
   next.workflow.profileHash = HOST_HASH;
   return next;
 }
@@ -1169,7 +1172,14 @@ test('hash mode still excludes a shot whose content version has a Manual binding
     assert.equal(h.posts.length, posted, 'a known Manual hash is never taught or overwritten');
     assert.equal(h.current, 2);
     const recordAfter = machineRecord(h.stored());
-    const same = { ...recordAfter, consumed: recordBefore.consumed, highWater: recordBefore.highWater };
+    // The readiness fence is allowed to move forward and never backward; it is asserted explicitly instead of being
+    // silently dropped from the record comparison.
+    assert.equal(Number.isFinite(recordBefore.recoveryCutoff), true, 'the previous record carries a finite readiness fence');
+    assert.equal(Number.isFinite(recordAfter.recoveryCutoff), true, 'the record still carries a finite readiness fence');
+    assert.equal(recordAfter.recoveryCutoff >= recordBefore.recoveryCutoff, true,
+      'the readiness fence is monotone: ' + recordAfter.recoveryCutoff + ' >= ' + recordBefore.recoveryCutoff);
+    const same = { ...recordAfter, consumed: recordBefore.consumed, highWater: recordBefore.highWater,
+      recoveryCutoff: recordBefore.recoveryCutoff };
     assert.deepEqual(same, recordBefore, 'the shot is only fenced: no learning, no Manual change');
     assert.deepEqual(recordAfter.programs, recordBefore.programs);
     const ignored = h.status().decisions.find(d => d.reason === 'manual_shot_ignored' && d.shotId === 'hash-manual-history');
@@ -1177,4 +1187,70 @@ test('hash mode still excludes a shot whose content version has a Manual binding
     assert.equal(ignored.profileHash, HOST_HASH);
     assert.equal(ignored.basis, 'known_manual_hash', 'the hash the shot carries owns the Manual choice');
   } finally { h.plugin.onUnload(); }
+});
+
+// Acceptance 5 boundary on an old (name-only) host: the readiness fence rejects a shot stamped at or before the moment
+// this instance became ready, and accepts one genuinely after it. The clock is explicit and ticked, so neither boundary
+// depends on real elapsed time.
+test('a name-only host rejects shots at or before readiness and learns from one genuinely after it', async () => {
+  const clock = controlledClock(Date.parse('2026-11-26T12:00:00.000Z'));
+  const h = harness({ clock, shots: [] });
+  h.history = []; // nothing in history: only the readiness fence can reject the boundary shots
+  try {
+    await h.start();
+    assert.equal(h.status().ready, true);
+    assert.equal(h.status().profile.compatibility, 'name');
+    const readyAt = clock.now;
+    const record = machineRecord(h.stored());
+    assert.equal(Number.isFinite(record.recoveryCutoff), true, 'readiness recorded a finite fence');
+    assert.equal(record.recoveryCutoff >= readyAt, true, 'the fence is at or after the readiness instant');
+    assert.equal(record.highWater, -1, 'an empty history leaves the fence as the only guard');
+
+    // Both boundary shots are stamped strictly after the history fence, so the history cannot be what rejects them.
+    const before = shot('before-ready');
+    before.timestamp = new Date(readyAt - 1000).toISOString();
+    const at = shot('at-ready');
+    at.timestamp = new Date(readyAt).toISOString();
+    for (const boundary of [before, at]) {
+      assert.equal(Date.parse(boundary.timestamp) > record.highWater, true,
+        boundary.id + ' is newer than the history fence, so only the readiness cutoff can exclude it');
+    }
+    h.shots.push(before, at);
+    await h.store('before-ready');
+    await h.store('at-ready');
+    assert.equal(h.posts.length, 0, 'AT_OR_BEFORE_READINESS_LEARNED: a shot stamped at or before readiness was learned');
+    assert.equal(h.status().decisions.some(d => d.reason === 'old_or_duplicate_shot' && d.shotId === 'before-ready'), true);
+    assert.equal(h.status().decisions.some(d => d.reason === 'old_or_duplicate_shot' && d.shotId === 'at-ready'), true);
+
+    // A shot genuinely after readiness still teaches, and the fence never moves backwards.
+    clock.tick(1000);
+    const after = shot('after-ready');
+    after.timestamp = new Date(clock.now).toISOString();
+    h.shots.push(after);
+    await h.store('after-ready');
+    assert.equal(h.posts.length, 1, 'a shot after readiness still learns on a name-only host');
+    assert.ok(Math.abs(h.posts[0].flowMultiplier - 1.45) < 0.01);
+    const later = machineRecord(h.stored());
+    assert.equal(Number.isFinite(later.recoveryCutoff), true, 'the fence stays finite');
+    assert.equal(later.recoveryCutoff >= record.recoveryCutoff, true, 'the fence stayed monotone');
+  } finally { h.plugin.onUnload(); }
+
+  // Discrimination proof: with the readiness fence removed from the same compiled bundle, the SAME boundary fixture
+  // learns. Without this the test could pass on the history fence alone and never exercise the cutoff.
+  const unfenced = payload.plugin
+    .split("    m.recoveryCutoff = Math.max(typeof m.recoveryCutoff === 'number' ? m.recoveryCutoff : -Infinity, Date.now());\n").join('')
+    .split('    m.recoveryCutoff = Math.max(m.recoveryCutoff, Date.now());\n').join('');
+  assert.notEqual(unfenced, payload.plugin, 'the cutoff enforcement was removed from the mutated copy');
+  const probeClock = controlledClock(Date.parse('2026-11-26T12:00:00.000Z'));
+  const probe = harness({ clock: probeClock, shots: [], source: unfenced });
+  probe.history = [];
+  try {
+    await probe.start();
+    const atReady = shot('at-ready');
+    atReady.timestamp = new Date(probeClock.now).toISOString();
+    probe.shots.push(atReady);
+    await probe.store('at-ready');
+    assert.equal(probe.posts.length, 1,
+      'CUTOFF_PROBE_NOT_DISCRIMINATING: without the cutoff the same boundary shot must learn');
+  } finally { probe.plugin.onUnload(); }
 });
