@@ -1849,6 +1849,282 @@ test('a shot reported during the first startup snapshot is never learned, after 
   } finally { h.plugin.onUnload(); }
 });
 
+// A replacement that reports a shot while it is still unready does not stop protecting that shot at the first safety
+// hold it reaches afterwards. The id is part of the snapshot that ends the pause, so an explicit reload cannot be
+// outrun by a replay whose own timestamp is ahead of the history fence and the recovery cutoff alike.
+async function retainedPreDispatch() {
+  const seed = harness({ ackAt: 3 });
+  await seed.start();
+  await seed.store(); // the intent write is stored, its acknowledgement is lost before any command is dispatched
+  const saved = seed.stored();
+  assert.equal(seed.posts.length, 0, 'no command was dispatched before the replacement');
+  assert.ok(saved.pending, 'the pre-dispatch intent is retained');
+  seed.plugin.onUnload();
+  return saved;
+}
+
+for (const transition of ['initial', 'deferred']) test(`${transition} startup skip survives the first safety hold and the explicit reload never replays it`, async () => {
+  const saved = await retainedPreDispatch(), intent = structuredClone(saved.pending), machine = 's:' + serial;
+  const clock = controlledClock();
+  // 12:00:30Z is ahead of the empty history fence, of the startup fence and of the recovery cutoff below, so only the
+  // reported id can exclude this shot.
+  const future = shot('held-future', 1.45, 30);
+  const h = harness({ saved, clock, shots: [future] });
+  h.history = []; // withheld from history: no timestamp fence can protect it
+  // Deferred: the first pass cannot even read a current machine, so it waits for availability; the shot is reported
+  // inside that wait and the released read then reaches the retained intent. Initial: the shot is reported inside the
+  // very first startup snapshot.
+  if (transition === 'deferred') h.connection = 'disconnected';
+  let delivered = false;
+  h.hook = async u => {
+    if (delivered || transition !== 'initial' || !u.pathname.endsWith('/machine/state')) return;
+    delivered = true;
+    await h.event('shotStored', { id: 'held-future' });
+  };
+  try {
+    await h.start();
+    if (transition === 'deferred') {
+      assert.equal(h.status().startup.reason, 'no_current_machine');
+      assert.equal(h.status().held, null, 'ordinary startup availability is not a safety hold');
+      await h.event('shotStored', { id: 'held-future' });
+      delivered = true;
+      clock.tick(1000);
+      h.connection = 'connected';
+      await h.event('stateUpdate', {});
+    }
+    await h.settle();
+    // 1./2. The reported skip is followed by a genuine retained-intent hold that leaves every byte of the intent alone.
+    const paused = h.status();
+    assert.equal(delivered, true, 'the shot was reported while the instance was still unready');
+    assert.equal(paused.held, 'unresolved_write_intent', 'the retained intent owns the first genuine safety hold');
+    assert.equal(paused.startup, null);
+    assert.equal(paused.ready, false);
+    assert.equal(paused.decisions.some(d => d.reason === 'shot_skipped_while_paused' && d.shotId === 'held-future'), true,
+      'SKIP_NOT_REPORTED: the unready shot was not reported as skipped');
+    assert.deepEqual(h.stored().pending, intent, 'the retained intent, its hash and its machine binding are untouched');
+    assert.equal(h.posts.length, 0, 'no command is sent on the way into the hold');
+    // Nothing resumes implicitly: an ordinary machine event leaves the pause and the intent exactly where they were.
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(h.status().held, 'unresolved_write_intent', 'SKIP_IMPLICIT_RESUME: a routine event resumed the hold');
+    assert.deepEqual(h.stored().pending, intent);
+    assert.equal(h.posts.length, 0);
+    // 3. Only an explicit, settled review of that exact pause is accepted.
+    const review = (await h.view()).recovery;
+    assert.equal(review.available, true);
+    assert.equal(review.action, 'reload_current');
+    assert.equal(review.requiresSettledConfirmation, true);
+    assert.equal(review.mode, 'auto');
+    const body = { action: 'reload_current', context: review.context, profileKey: review.profileKey, value: review.value, confirmSettled: true };
+    const before = h.stored(), writes = h.writes.length, attempts = h.storageAttempts;
+    assert.equal((await h.recover({ context: review.context, profileKey: review.profileKey, value: review.value })).status, 400,
+      'SKIP_UNCONFIRMED_RECOVERY: a request without the explicit settled confirmation was not refused');
+    assert.equal((await h.recover({ ...body, context: 'another:session:context' })).status, 409);
+    assert.equal((await h.recover({ ...body, profileKey: 'p:another-program' })).status, 409);
+    assert.equal((await h.recover({ ...body, value: 1.99 })).status, 409);
+    assert.deepEqual(h.stored(), before, 'an unconfirmed or stale recovery request changes nothing');
+    assert.equal(h.writes.length, writes); assert.equal(h.storageAttempts, attempts);
+    assert.equal(h.status().held, 'unresolved_write_intent'); assert.equal(h.posts.length, 0);
+    // The pause-ending snapshot already carries the exclusion when it is acknowledged, and readiness is declared only
+    // after that acknowledgement: the completion is held here to prove readiness cannot outrun the exclusion.
+    h.holdAckWhere = payload => payload.pending === null && !!(payload.lastRecovery && payload.lastRecovery.status === 'completed');
+    let responded = false;
+    const settling = h.recover(body).then(result => { responded = true; return result; });
+    await h.waitAck();
+    const inflight = { excluded: h.stored().machines[machine].consumed.includes('held-future'),
+      ready: h.status().ready, held: h.status().held, posts: h.posts.length };
+    assert.equal(responded, false, 'SKIP_READY_BEFORE_ACK: recovery responded while completion ACK was outstanding');
+    assert.deepEqual(h.acked().pending, intent, 'the last acknowledged record still retains the intent');
+    let completionAckBeforeReady = null;
+    h.ackHook = () => {
+      completionAckBeforeReady = { snapshot: h.acked(), ready: h.status().ready, responded };
+    };
+    h.holdAckWhere = null; // only the pause-ending write is held; the replay below must meet ordinary storage
+    h.releaseAck();
+    const done = await settling;
+    h.ackHook = null;
+    assert.equal(done.status, 200, 'the explicit reload completes: ' + done.body);
+    assert.equal(inflight.ready, false, 'SKIP_READY_BEFORE_ACK: readiness was declared while the pause-ending write was unacknowledged');
+    assert.equal(inflight.held, 'unresolved_write_intent', 'SKIP_READY_BEFORE_ACK: the pause ended before its write was acknowledged');
+    assert.equal(inflight.posts, 0, 'SKIP_READY_BEFORE_ACK: a command was sent before the pause ended');
+    assert.equal(inflight.excluded, true,
+      'SKIP_EXCLUSION_NOT_IN_ACKED_RESUME: the pause-ending snapshot did not carry the reported skip');
+    assert.equal(JSON.parse(done.body).saved, true);
+    assert.equal(JSON.parse(done.body).mode, 'auto');
+    assert.equal(JSON.parse(done.body).calibrationCommandSent, false);
+    const acknowledged = h.acked();
+    assert.deepEqual(completionAckBeforeReady, { snapshot: acknowledged, ready: false, responded: false });
+    assert.deepEqual(acknowledged, h.stored());
+    assert.equal(acknowledged.pending, null);
+    assert.equal(acknowledged.lastRecovery.status, 'completed');
+    assert.deepEqual(acknowledged.lastRecovery.previousIntent, intent, 'the audited intent is exactly the retained one');
+    assert.equal(acknowledged.lastRecovery.serial, serial);
+    assert.equal(acknowledged.lastRecovery.profileHash, profileHashOf(profile));
+    assert.equal(acknowledged.lastRecovery.mode, 'auto');
+    assert.equal(acknowledged.machines[machine].consumed.includes('held-future'), true);
+    const futureStamp = Date.parse(future.timestamp + 'Z');
+    assert.ok(futureStamp > Math.max(acknowledged.machines[machine].highWater, acknowledged.machines[machine].recoveryCutoff));
+    assert.equal(h.status().held, null); assert.equal(h.status().ready, true);
+    assert.equal(h.posts.length, 0, 'the explicit reload never resends the retained command');
+    // 4. The replayed skip teaches nothing and changes nothing, in this process and after a reload of the record.
+    const durable = h.stored(), programKey = h.status().profile.key;
+    await h.event('shotStored', { id: 'held-future' });
+    await h.settle();
+    assert.equal(h.posts.length, 0, 'SKIP_REPLAY_LEARNED: the reported skip was learned and applied after the explicit reload');
+    assert.deepEqual(h.stored(), durable, 'SKIP_REPLAY_CHANGED_STATE: a replayed skip changed learning, program or target');
+    assert.equal(h.status().decisions[0].reason, 'old_or_duplicate_shot');
+    assert.equal(h.status().decisions[0].shotId, 'held-future');
+    h.plugin.onUnload();
+    const restart = harness({ saved: acknowledged, clock, shots: [structuredClone(future)] });
+    restart.history = [];
+    await restart.start();
+    try {
+      assert.equal(restart.status().held, null); assert.equal(restart.status().ready, true);
+      const reloaded = restart.acked();
+      assert.ok(futureStamp > Math.max(reloaded.machines[machine].highWater, reloaded.machines[machine].recoveryCutoff));
+      await restart.event('shotStored', { id: 'held-future' });
+      await restart.settle();
+      assert.equal(restart.posts.length, 0, 'SKIP_RESTART_REPLAY: a reloaded instance learned from the excluded shot');
+      assert.deepEqual(restart.stored(), reloaded, 'SKIP_RESTART_REPLAY: the replay changed the reloaded record');
+      assert.equal(restart.status().decisions[0].reason, 'old_or_duplicate_shot');
+      assert.equal(restart.stored().machines[machine].consumed.includes('held-future'), true);
+      // 5. The rejected future stamp never became the history fence, so a genuinely new, accurately stamped shot teaches.
+      assert.equal(restart.stored().machines[machine].highWater < futureStamp, true,
+        'SKIP_HIGHWATER_POISONED: the excluded future shot moved the history fence');
+      clock.tick(3000);
+      const fresh = shot('held-future-fresh', 1.45, 1);
+      fresh.timestamp = new Date(clock.now).toISOString();
+      restart.shots.push(fresh);
+      await restart.event('shotStored', { id: 'held-future-fresh' });
+      await restart.settle();
+      assert.deepEqual(restart.posts, [{ flowMultiplier: 1.45 }], 'a genuinely new shot after the reload still teaches');
+      assert.equal(restart.current, 1.45, 'the guarded result is applied and verified');
+      const taught = restart.stored().machines[machine];
+      assert.equal(taught.programs[programKey].applied, restart.posts[0].flowMultiplier);
+      assert.equal(taught.expected, restart.posts[0].flowMultiplier);
+      assert.equal(restart.status().held, null);
+      assert.equal(taught.consumed.includes('held-future'), true, 'the excluded id stays consumed and durable');
+    } finally { restart.plugin.onUnload(); }
+  } finally { h.plugin.onUnload(); }
+});
+
+test('an exclusion write or pause-ending acknowledgement that fails never reports a completed recovery', async () => {
+  // The same reported skip, with the only way on being the explicit reload: a write that carries the exclusion fails
+  // before it is stored, or the pause-ending write is stored without ever being acknowledged. Neither may report
+  // success, resume calibration or open a replay, and the durable record keeps the exclusion either way.
+  for (const failure of ['exclusion-write', 'pause-ending-ack']) {
+    const saved = await retainedPreDispatch(), intent = structuredClone(saved.pending), machine = 's:' + serial;
+    const clock = controlledClock(), timers = controlledTimers(clock);
+    const future = shot('held-future', 1.45, 30);
+    const h = harness({ saved, clock, timers, shots: [future] });
+    h.history = [];
+    let delivered = false;
+    h.hook = async u => {
+      if (delivered || !u.pathname.endsWith('/machine/state')) return;
+      delivered = true;
+      await h.event('shotStored', { id: 'held-future' });
+    };
+    try {
+      await h.start();
+      await h.settle();
+      assert.equal(h.status().held, 'unresolved_write_intent');
+      const review = (await h.view()).recovery;
+      const body = { action: 'reload_current', context: review.context, profileKey: review.profileKey, value: review.value, confirmSettled: true };
+      const armed = h.storageAttempts;
+      if (failure === 'exclusion-write') {
+        // The preparation is acknowledged, then the write that adds the exclusion is refused before it is stored.
+        h.failStorageAt = armed + 2;
+      } else {
+        // The host persists the pause-ending write but withholds its ACK: the deadline is the only pending job.
+        h.holdAckWhere = payload => payload.pending === null && !!(payload.lastRecovery && payload.lastRecovery.status === 'completed');
+      }
+      const settling = h.recover(body);
+      if (failure === 'pause-ending-ack') {
+        await h.waitAck();
+        assert.equal(await timers.next(), true, 'the acknowledgement deadline is the only pending job');
+      }
+      const failed = await settling;
+      assert.equal(failed.status, 503, failure + ': SKIP_RECOVERY_FAILURE_REPORTED: a failed recovery reported success');
+      assert.equal(JSON.parse(failed.body).uncertain, true, failure + ': the outcome is reported as unknown');
+      assert.equal(h.status().ready, false, failure + ': SKIP_RECOVERY_FAILURE_REPORTED: readiness was declared anyway');
+      assert.equal(h.status().held, failure === 'exclusion-write' ? 'storage_write_failed' : 'storage_ack_timeout',
+        failure + ': STORAGE_UNCERTAINTY_PRECEDENCE: the unknown storage outcome is not the reported pause');
+      assert.equal(h.status().canRetryRead, false, failure + ': an unknown storage outcome offers no read retry');
+      assert.equal(h.posts.length, 0, failure + ': no command is sent');
+      if (failure === 'exclusion-write') {
+        assert.deepEqual(h.stored().pending, intent, failure + ': the retained intent is restored, not dropped');
+      }
+      const durable = h.stored();
+      assert.equal(durable.machines[machine].consumed.includes('held-future'), true,
+        failure + ': the exclusion reached the durable record one way or another');
+      h.plugin.onUnload();
+      const restart = harness({ saved: durable, clock, shots: [structuredClone(future)] });
+      await restart.start();
+      try {
+        assert.equal(restart.stored().machines[machine].consumed.includes('held-future'), true,
+          failure + ': the reloaded record lost the reported skip');
+        const posted = restart.posts.length;
+        await restart.event('shotStored', { id: 'held-future' });
+        await restart.settle();
+        assert.equal(restart.posts.length, posted, failure + ': SKIP_FAILED_RECOVERY_REPLAY: a reload learned from the report');
+      } finally { restart.plugin.onUnload(); }
+    } finally { h.plugin.onUnload(); }
+  }
+});
+
+test('an ordinary ready-runtime hold still starts a new skip episode and keeps reported ids durable', async () => {
+  const clock = controlledClock(), h = harness({ clock });
+  const machine = 's:' + serial;
+  async function loseConnection() {
+    clock.tick(2500); // past the observation cooldown
+    h.connection = 'disconnected';
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(h.status().held, 'no_current_machine', 'a lost machine still pauses the runtime');
+    assert.equal(h.status().ready, false);
+  }
+  async function reconnect() {
+    clock.tick(2500);
+    h.connection = 'connected';
+    const before = h.status(), writes = h.writes.length;
+    // An ordinary pause still needs its own explicit retry, and that retry carries the reported skips.
+    await h.event('stateUpdate', {});
+    await h.settle();
+    assert.equal(h.status().held, 'no_current_machine', 'a routine event never clears an ordinary pause');
+    assert.equal(h.writes.length, writes);
+    assert.equal((await h.recover({ action: 'retry_read', context: before.context, profileKey: before.profile.key })).status, 200);
+    assert.equal(h.status().held, null); assert.equal(h.status().ready, true);
+    assert.equal(h.posts.length, 0, 'resuming reads never sends a calibration command');
+  }
+  try {
+    await h.start();
+    assert.equal(h.status().ready, true);
+    await loseConnection();
+    const usable = shot('runtime-skip', 1.45, 5);
+    h.shots.push(usable);
+    await h.event('shotStored', { id: 'runtime-skip' });
+    assert.equal(h.posts.length, 0, 'a paused runtime never evaluates or applies a shot');
+    assert.equal(h.status().shotsSkippedWhilePaused.count, 1);
+    await reconnect();
+    assert.equal(h.stored().machines[machine].consumed.includes('runtime-skip'), true, 'the acknowledged resume excludes it');
+    await h.event('shotStored', { id: 'runtime-skip' });
+    await h.settle();
+    assert.equal(h.posts.length, 0, 'the reported skip cannot replay into learning after the resume');
+    // A second ordinary pause still begins a fresh episode for the displayed counters, and the id reported in the first
+    // one stays excluded: entering an ordinary hold never deletes an id that only a durable write may retire.
+    await loseConnection();
+    assert.equal(h.status().shotsSkippedWhilePaused.count, 0, 'a new ordinary hold episode resets the displayed counters');
+    assert.equal(h.status().shotsSkippedWhilePaused.lastShotId, null);
+    await h.event('shotStored', { id: 'runtime-skip' });
+    assert.equal(h.status().shotsSkippedWhilePaused.count, 1, 'the new episode reports its own skip');
+    await reconnect();
+    assert.equal(h.stored().machines[machine].consumed.includes('runtime-skip'), true);
+    await h.event('shotStored', { id: 'runtime-skip' });
+    await h.settle();
+    assert.equal(h.posts.length, 0, 'STALE_SKIP_REPLAY: a replayed skip taught after the second resume');
+  } finally { h.plugin.onUnload(); }
+});
+
 test('an event that arrives while a startup pass is in flight still finishes the startup', async () => {
   // Machine and workflow transitions both arrive while the in-flight pass has already captured a busy reading. Neither
   // may be dropped: one coalesced recheck follows the serialized pass, and nothing runs while it is still in flight.
