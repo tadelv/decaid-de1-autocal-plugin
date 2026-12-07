@@ -1,4 +1,4 @@
-var FLOW_CAL_METADATA = {"id":"auto-flow-cal.reaplugin","version":"2.0.4"};
+var FLOW_CAL_METADATA = {"id":"auto-flow-cal.reaplugin","version":"2.1.0"};
 function createMeasurementHelpers() {
   var ALLOWED_MODELS = ["DE1", "DE1Plus", "DE1Pro", "DE1XL", "DE1Cafe", "DE1XXL", "DE1XXXL"];
   function finite(value) {
