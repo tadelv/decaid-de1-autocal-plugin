@@ -87,6 +87,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
   }
   function noticeMessage(reason) {
     var messages = {
+      machine_sleeping: 'The DE1 is sleeping. Calibration will be checked when it wakes.',
       machine_changed: 'A different DE1 was detected. Calibration follows the connected machine; check the value before changing it.',
       invalid_machine_identity: 'No current DE1 could be verified. Check its connection, then tap Check again.',
       no_current_machine: 'No current DE1 could be verified. Check its connection, then tap Check again.',
@@ -242,6 +243,8 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       // read-only display, and it never selects, confirms or writes a machine.
       var before = identity(await read('/machine/info'));
       var device = await inventory();
+      var machineState = await read('/machine/state');
+      if (machineState.state && machineState.state.state === 'sleeping') throw new Error('machine_sleeping');
       var calibration = await read('/machine/calibration');
       var readAt = new Date().toISOString();
       var after = identity(await read('/machine/info'));
@@ -255,7 +258,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     })().catch(async function (error) {
       // A cached identity is not evidence: an unreadable or replaced machine is reported, never shown as current.
       var reason = String(error.message || error);
-      await tell({ error: reason });
+      if (reason !== 'machine_sleeping') await tell({ error: reason });
       if (!closed && token === revision) {
         cache = { value: null, readAt: cache.readAt, error: reason, machine: null };
         revision++; changed();
@@ -395,13 +398,13 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       text('message', m.notice || '');
       size();
     }
-    async function refresh() {
+    async function refresh(cached) {
       if (stopped || busy || changing || document.hidden) return;
       busy = true; buttons(); controller = new AbortController();
       var active = controller;
       var timeout = setTimeout(function () { active.abort(); }, 8000);
       try {
-        var url = new URL(window.location.href); url.pathname = url.pathname.replace(/\/ui\/?$/, '/view'); url.search = '';
+        var url = new URL(window.location.href); url.pathname = url.pathname.replace(/\/ui\/?$/, '/view'); url.search = cached === true ? '?cached=true' : '';
         var response = await fetch(url.href, { method: 'GET', cache: 'no-store', signal: controller.signal });
         if (!response.ok) throw new Error('unavailable');
         var next = await response.json(); if (!stopped) paint(next);
@@ -551,7 +554,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     document.getElementById('fit-details').addEventListener('toggle', size);
     window.addEventListener('resize', size); window.addEventListener('pagehide', cleanup, { once: true });
     document.addEventListener('visibilitychange', visible);
-    post({ type: 'streamline:ready' }); paint(initial); refresh(); interval = setInterval(refresh, 5000);
+    post({ type: 'streamline:ready' }); paint(initial); refresh(); interval = setInterval(function () { return refresh(true); }, 5000);
   }
   return {
     observe: observe, changed: changed, model: model,
@@ -561,6 +564,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       if (request.method && request.method !== 'GET') return json(request, 405, { error: 'read_only' });
       if (request.endpoint === 'skin') return json(request, 200, skin());
       if (request.endpoint === 'ui') return page(request);
+      if (request.query && request.query.cached === 'true') return json(request, 200, model());
       return refresh().then(function (m) { return json(request, 200, m); });
     }
   };

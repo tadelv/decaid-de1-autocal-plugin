@@ -65,6 +65,8 @@ Read the panel's mode line before you use the machine normally:
 
 The big number in the panel and the `×…` on Brew are the **last value read from the machine**, not a proposed target or a guarantee of the value right now. **Check again** requests a fresh reading. **More details → Last value set** shows the last value the plugin itself wrote and verified.
 
+Routine calibration checks happen when a different profile is loaded or the DE1 wakes from sleeping to idle—not on repeated state updates. Profile changes and startup while sleeping wait until wake. The panel's periodic refresh uses the last checked value; opening it or tapping **Check again** requests a fresh reading unless the machine is sleeping. Startup, explicit controls, shot-driven changes and their safety verification still read as needed.
+
 Do not start a shot, switch profiles or machines, or edit the calibration on the DE1 while a change is pending.
 
 ### What "learning" actually means
