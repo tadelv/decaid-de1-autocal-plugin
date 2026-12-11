@@ -574,6 +574,7 @@ for (const setup of ['busy', 'profile-changed']) test(`a replacement after ${set
 // Request accounting for the controller's own work: the four snapshot endpoints are what an activation or an
 // application evaluates. A caller's profile read, a history fence and shot inspection are not part of that count.
 const snapshotPaths = ['/devices', '/machine/info', '/workflow', '/machine/state', '/machine/calibration', '/machine/info', '/devices'];
+const identityPaths = ['/devices', '/machine/info', '/machine/info', '/devices'];
 function reads(h, from) {
   return h.calls.slice(from).filter(c => c.url && c.method !== 'POST' && !new URL(c.url).pathname.endsWith('/shots'))
     .map(c => new URL(c.url).pathname.replace('/api/v1', ''));
@@ -3320,7 +3321,7 @@ for (const [action, pause] of [
     assert.equal(h.status().ready, true, 'the replacement finishes its own startup first');
     h.connection = 'disconnected';
     clock.tick(3000);
-    await h.wake();
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     assert.equal(h.status().held, 'no_current_machine');
     h.connection = 'connected';
@@ -4061,7 +4062,7 @@ async function resumePause(action) {
     await h.start();
     h.connection = 'disconnected';
     clock.tick(3000);
-    await h.wake();
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     assert.equal(h.status().held, 'no_current_machine');
     h.connection = 'connected';
@@ -4461,7 +4462,7 @@ test('an idle switch with an unchanged profile is observed and bound without a m
     h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
     h.current = 1.02;
     h.shots = [shotAt('b-first', secondSerial, 1.6, 4)];
-    await h.wake();
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     const switched = h.status();
     assert.deepEqual(switched.target, { model: 'DE1Pro', serial: secondSerial });
@@ -4489,7 +4490,62 @@ test('routine state telemetry never polls calibration, including while sleeping'
       h.clock.tick(3000);
       await h.event('stateUpdate', { state: { state } });
     }
-    assert.deepEqual(reads(h, mark), [], 'telemetry is not a request for calibration');
+    assert.deepEqual(reads(h, mark), Array.from({ length: 4 }, () => identityPaths).flat(),
+      'ordinary telemetry only checks identity/inventory, never calibration or workflow');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('identity-only telemetry checks stay throttled and single-flight without touching calibration', async () => {
+  const h = harness();
+  let release;
+  try {
+    await h.start();
+    const saved = h.stored();
+    let mark = h.calls.length;
+    h.clock.tick(1999);
+    await h.event('stateUpdate', { state: { state: 'idle' } });
+    assert.deepEqual(reads(h, mark), [], 'recent startup observations share the cooldown');
+    h.clock.tick(1);
+    await h.event('stateUpdate', { state: { state: 'idle' } });
+    assert.deepEqual(reads(h, mark), identityPaths);
+    mark = h.calls.length;
+    for (let i = 0; i < 50; i++) await h.event('stateUpdate', { state: { state: 'idle' } });
+    assert.deepEqual(reads(h, mark), [], 'a burst cannot bypass the two-second limit');
+    h.clock.tick(2000);
+    h.hook = u => {
+      if (u.pathname.endsWith('/machine/info')) {
+        h.hook = null; return new Promise(resolve => { release = resolve; });
+      }
+    };
+    const checking = h.event('stateUpdate', { state: { state: 'idle' } });
+    await h.settle();
+    assert.equal(typeof release, 'function');
+    h.clock.tick(3000);
+    for (let i = 0; i < 50; i++) await h.event('stateUpdate', { state: { state: 'idle' } });
+    release();
+    await checking;
+    assert.deepEqual(reads(h, mark), identityPaths, 'even an expired cooldown cannot overlap the in-flight check');
+    assert.deepEqual(h.stored(), saved); assert.equal(h.posts.length, 0);
+  } finally { if (release) release(); h.plugin.onUnload(); }
+});
+
+test('ordinary telemetry cannot clear or move a live unresolved intent to another machine', async () => {
+  const h = harness();
+  try {
+    await h.start(); h.failPost = true; await h.store();
+    const saved = h.stored(), held = h.status().held, posts = h.posts.length;
+    assert.ok(saved.pending);
+    h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
+    const mark = h.calls.length;
+    for (let i = 0; i < 3; i++) {
+      h.clock.tick(3000);
+      await h.event('stateUpdate', { state: { state: 'idle' } });
+    }
+    assert.deepEqual(reads(h, mark), [], 'a safety hold is not a discovery authorization');
+    assert.equal(h.status().held, held);
+    assert.deepEqual(h.stored(), saved);
+    assert.equal(h.posts.length, posts);
+    assert.equal(h.stored().machines['s:' + secondSerial], undefined);
   } finally { h.plugin.onUnload(); }
 });
 
@@ -4580,7 +4636,7 @@ test('unchanged workflows and malformed state events do not request calibration'
       h.clock.tick(3000);
       await h.event('stateUpdate', payload);
     }
-    assert.deepEqual(reads(h, mark), ['/workflow']);
+    assert.deepEqual(reads(h, mark), ['/workflow', ...Array.from({ length: 4 }, () => identityPaths).flat()]);
     await h.select(otherProgram);
     assert.ok(reads(h, mark).includes('/machine/calibration'), 'a newly selected profile still checks the value');
     assert.equal(h.status().held, null);
@@ -4605,6 +4661,56 @@ test('cached panel polls perform no reads, including during a recovery hold', as
     assert.ok(reads(h, mark).includes('/machine/calibration'), 'explicit Check again still reviews a hold');
   } finally { h.plugin.onUnload(); }
 });
+
+for (const kind of ['external_change', 'unresolved_intent']) {
+  test(`sleeping recovery views defer calibration and preserve ${kind}`, async () => {
+    const h = kind === 'unresolved_intent' ? (await reloadHold()).h : harness();
+    try {
+      if (kind === 'external_change') {
+        await h.start(); h.current = 1.2; await h.wake();
+      }
+      const oldReview = (await h.view()).recovery;
+      assert.equal(oldReview.available, true);
+      const held = h.status().held, saved = h.stored(), writes = h.writes.length, posts = h.posts.length;
+      h.state = 'sleeping'; // The REST state, not an event or cached UI value, must guard fresh reviews.
+      let mark = h.calls.length;
+      const cached = async () => JSON.parse((await h.plugin.__httpRequestHandler({
+        endpoint: 'view', method: 'GET', query: { cached: 'true' }
+      })).body);
+      await cached();
+      assert.deepEqual(reads(h, mark), [], 'cached review is still I/O-free');
+      for (let i = 0; i < 3; i++) {
+        const view = await h.view();
+        assert.ok(!reads(h, mark).includes('/machine/calibration'), 'fresh recovery must not bypass the sleep guard');
+        assert.equal(view.recovery.available, false);
+        assert.equal(view.recovery.reason, 'machine_sleeping');
+        assert.match(view.recoveryText, /wake.*Check again/i);
+      }
+      mark = h.calls.length;
+      assert.equal((await cached()).recovery.available, false);
+      assert.deepEqual(reads(h, mark), []);
+      assert.equal(h.status().held, held);
+      assert.deepEqual(h.stored(), saved, 'neither intent nor per-machine records are rewritten by a sleeping review');
+      assert.equal(h.writes.length, writes); assert.equal(h.posts.length, posts);
+      await h.wake();
+      assert.equal(h.status().held, held, 'wake is not recovery consent');
+      assert.equal((await h.recover({ ...recoveryBody(oldReview), confirmCurrent: true, action: oldReview.action })).status, 409,
+        'the pre-sleep confirmation cannot be reused');
+      mark = h.calls.length;
+      const review = (await h.view()).recovery;
+      assert.equal(review.available, true);
+      assert.ok(reads(h, mark).includes('/machine/calibration'), 'explicit review reads fresh after wake');
+      assert.equal(h.status().held, held);
+      assert.deepEqual(h.stored(), saved);
+      const body = { ...recoveryBody(review), confirmCurrent: true, action: review.action };
+      assert.ok((await h.recover({ ...body, confirmCurrent: false, confirmSettled: false })).status >= 400);
+      assert.equal(h.status().held, held);
+      assert.equal((await h.recover(body)).status, 200);
+      assert.equal(h.status().held, null);
+      assert.equal(h.posts.length, posts, 'explicit recovery never resends calibration');
+    } finally { h.plugin.onUnload(); }
+  });
+}
 
 test('startup while sleeping waits without calibration reads and arms on wake', async () => {
   const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
@@ -4635,7 +4741,8 @@ test('wake checks are serialized and repeated idle events never schedule more ch
       h.clock.tick(3000);
       await h.event('stateUpdate', { state: { state: 'idle' } });
     }
-    assert.deepEqual(reads(h, mark), [], 'elapsed time never authorizes another check');
+    assert.deepEqual(reads(h, mark), Array.from({ length: 10 }, () => identityPaths).flat(),
+      'elapsed time authorizes identity checks, not calibration reads');
     let release;
     h.hook = u => { if (u.pathname.endsWith('/machine/calibration')) { h.hook = null; return new Promise(resolve => { release = resolve; }); } };
     mark = h.calls.length;
@@ -4694,7 +4801,7 @@ test('repeated switches each move the context, and an old panel context can neve
     for (const [model, serialNumber, trigger] of [['DE1Pro', secondSerial, 'event'], ['DE1Plus', thirdSerial, 'view'], ['DE1Pro', serial, 'view']]) {
       clock.tick(3000);
       h.machine = { model, serialNumber };
-      if (trigger === 'event') { await h.wake(); await h.settle(); }
+      if (trigger === 'event') { await h.event('stateUpdate', { state: { state: 'idle' } }); await h.settle(); }
       else { const served = await h.view(); assert.equal(served.context, h.status().context, 'the served panel context follows the observation'); }
       const s = h.status();
       assert.deepEqual(s.target, { model, serial: serialNumber });
@@ -4721,7 +4828,7 @@ test('a controller inventory read failure stops the skin and the served panel pr
     clock.tick(3000);
     // Only the inventory GET fails: the cached machine/info stays readable and unchanged, which is the stale-cache trap.
     h.response = u => u.pathname === '/api/v1/devices' ? { ok: false, status: 503, json: async () => ({}) } : null;
-    const routine = h.wake();
+    const routine = h.event('stateUpdate', { state: { state: 'idle' } });
     await new Promise(resolve => setImmediate(resolve));
     for (let i = 0; i < 10 && timers.size; i++) await timers.next();
     await routine;
@@ -4763,7 +4870,7 @@ test('a transport id that changes inside one observation is discarded instead of
       return null;
     };
     clock.tick(3000);
-    await h.wake();
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     assert.equal(h.status().held, 'machine_changed');
     assert.equal(h.status().target, null, 'neither transport is trusted from an uncorrelated observation');
@@ -4808,7 +4915,7 @@ test('an observed disconnection clears readiness and the last target, and only C
     const before = h.status();
     clock.tick(3000);
     h.connection = 'disconnected';
-    await h.wake();
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     const lost = h.status();
     assert.equal(lost.ready, false);
@@ -4839,7 +4946,7 @@ test('the same serial reporting another supported model moves the context and re
     const before = h.status(), posted = h.posts.length;
     clock.tick(3000);
     h.machine = { model: 'DE1Plus', serialNumber: serial };
-    await h.wake();
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     const s = h.status();
     assert.deepEqual(s.target, { model: 'DE1Plus', serial }, 'a model change on the same serial is a new target identity');
