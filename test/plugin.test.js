@@ -39,8 +39,8 @@ function instrumented(source) {
   const patched = source
     .replace("function createPlugin(host) {\n  'use strict';", "function createPlugin(host) {\n  'use strict';\n  var __seam = host.__seam || {};")
     .replace('  async function check(s, token, p) {', '  async function check(s, token, p) {\n    if (__seam.check) await __seam.check(s, token, p);')
-    .replace('    var s = await snapshot();\n    if (!await check(s, token, { key: activeKey, serial: s.serial, hash: activeHash })) return;',
-      '    var s = await snapshot();\n    if (!await check(s, token, { key: activeKey, serial: s.serial, hash: activeHash })) return;\n    if (__seam.afterActivateCheck) await __seam.afterActivateCheck();')
+    .replace('    var s = initial || await snapshot(true);\n    if (!s) return;\n    if (!await check(s, token, { key: activeKey, serial: s.serial, hash: activeHash })) return;',
+      '    var s = initial || await snapshot(true);\n    if (!s) return;\n    if (!await check(s, token, { key: activeKey, serial: s.serial, hash: activeHash })) return;\n    if (__seam.afterActivateCheck) await __seam.afterActivateCheck();')
     .replace('    id: ID, version: VERSION,', '    id: ID, version: VERSION,\n    __internals: function () { return { activate: activate, apply: apply, serialized: serialized, pending: function () { return pending; }, generation: function () { return generation; } }; },');
   assert.match(patched, /__seam\.check/); assert.match(patched, /afterActivateCheck/); assert.match(patched, /__internals/);
   return patched;
@@ -124,6 +124,10 @@ function harness(options = {}) {
       await plugin.onEvent({ name: 'storageRead', payload: { key: 'calibration-v2', value: stored } });
     },
     async event(name, payload) { await plugin.onEvent({ name, payload }); },
+    async wake() {
+      h.state = 'sleeping'; await h.event('stateUpdate', { state: { state: h.state } });
+      h.state = 'idle'; await h.event('stateUpdate', { state: { state: h.state } });
+    },
     async view() { return JSON.parse((await plugin.__httpRequestHandler({ endpoint: 'view', method: 'GET' })).body); },
     async recover(body) { return await plugin.__httpRequestHandler({ endpoint: 'recover', method: 'POST', body }); },
     async store(id = 'new') { await plugin.onEvent({ name: 'shotStored', payload: { id } }); },
@@ -3316,7 +3320,7 @@ for (const [action, pause] of [
     assert.equal(h.status().ready, true, 'the replacement finishes its own startup first');
     h.connection = 'disconnected';
     clock.tick(3000);
-    await h.event('stateUpdate', {});
+    await h.wake();
     await h.settle();
     assert.equal(h.status().held, 'no_current_machine');
     h.connection = 'connected';
@@ -4057,7 +4061,7 @@ async function resumePause(action) {
     await h.start();
     h.connection = 'disconnected';
     clock.tick(3000);
-    await h.event('stateUpdate', {});
+    await h.wake();
     await h.settle();
     assert.equal(h.status().held, 'no_current_machine');
     h.connection = 'connected';
@@ -4457,7 +4461,7 @@ test('an idle switch with an unchanged profile is observed and bound without a m
     h.machine = { model: 'DE1Pro', serialNumber: secondSerial };
     h.current = 1.02;
     h.shots = [shotAt('b-first', secondSerial, 1.6, 4)];
-    await h.event('stateUpdate', {});
+    await h.wake();
     await h.settle();
     const switched = h.status();
     assert.deepEqual(switched.target, { model: 'DE1Pro', serial: secondSerial });
@@ -4475,56 +4479,190 @@ test('an idle switch with an unchanged profile is observed and bound without a m
   } finally { h.plugin.onUnload(); }
 });
 
-test('a burst of idle events observes once per cooldown and never overlaps a running snapshot', async () => {
-  const clock = controlledClock();
-  const h = harness({ clock });
+test('routine state telemetry never polls calibration, including while sleeping', async () => {
+  const h = harness();
   try {
     await h.start();
-    clock.tick(3000);
+    const mark = h.calls.length;
+    for (const state of ['idle', 'sleeping', 'sleeping', 'sleeping']) {
+      h.state = state;
+      h.clock.tick(3000);
+      await h.event('stateUpdate', { state: { state } });
+    }
+    assert.deepEqual(reads(h, mark), [], 'telemetry is not a request for calibration');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('waking checks calibration even inside the former polling cooldown and detects an outside change', async () => {
+  const h = harness();
+  try {
+    await h.start();
+    h.state = 'sleeping';
+    await h.event('stateUpdate', { state: { state: 'sleeping' } });
+    h.current = 1.2;
+    h.state = 'idle';
+    const mark = h.calls.length;
+    await h.event('stateUpdate', { state: { state: 'idle' } });
+    await h.settle();
+    assert.deepEqual(reads(h, mark), snapshotPaths);
+    assert.equal(h.status().held, 'external_change_detected');
+    assert.equal(h.posts.length, 0);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('profile changes while sleeping defer calibration until wake, using the latest profile', async () => {
+  const h = harness();
+  try {
+    await h.start();
+    h.state = 'sleeping'; // No event: the REST state must prevent reads even if telemetry was missed.
+    const mark = h.calls.length;
+    await h.select(otherProgram);
+    await h.select({ ...otherProgram, title: 'Latest' });
+    assert.ok(!reads(h, mark).includes('/machine/calibration'));
+    assert.equal(h.posts.length, 0);
+    h.state = 'idle';
+    await h.event('stateUpdate', { state: { state: 'idle' } });
+    await h.settle();
+    assert.ok(reads(h, mark).includes('/machine/calibration'));
+    assert.equal(h.status().profile.title, 'Latest');
+    assert.equal(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('pending learning waits through busy and sleeping telemetry, then applies on wake', async () => {
+  const h = harness();
+  try {
+    await h.start();
+    h.state = 'espresso';
+    await h.store();
+    assert.ok(h.status().pending);
+    const mark = h.calls.length;
+    for (const state of ['espresso', 'espresso', 'sleeping', 'sleeping', 'heating']) {
+      h.state = state; h.clock.tick(3000);
+      await h.event('stateUpdate', { state: { state } });
+    }
+    assert.deepEqual(reads(h, mark), [], 'a pending change does not turn telemetry into calibration polling');
+    assert.equal(h.posts.length, 0);
+    h.state = 'idle';
+    await h.event('stateUpdate', { state: { state: 'idle' } });
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.status().pending, null);
+    assert.equal(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('sleeping immediately before dispatch defers the command until wake', async () => {
+  const h = harness();
+  try {
+    await h.start();
+    let slept = false;
+    h.ackHook = () => {
+      if (!slept && h.stored().pending) { slept = true; h.state = 'sleeping'; }
+    };
+    await h.store();
+    assert.equal(slept, true);
+    assert.equal(h.posts.length, 0, 'the final state check prevents a sleeping write');
+    assert.ok(h.status().pending);
+    assert.equal(h.status().unresolvedIntent, null, 'the unsent durable intent is cleared');
+    await h.wake();
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('unchanged workflows and malformed state events do not request calibration', async () => {
+  const h = harness();
+  try {
+    await h.start();
+    const mark = h.calls.length;
+    await h.event('workflowUpdated', h.workflow);
+    for (const payload of [null, {}, { state: 'idle' }, { state: {} }]) {
+      h.clock.tick(3000);
+      await h.event('stateUpdate', payload);
+    }
+    assert.deepEqual(reads(h, mark), ['/workflow']);
+    await h.select(otherProgram);
+    assert.ok(reads(h, mark).includes('/machine/calibration'), 'a newly selected profile still checks the value');
+    assert.equal(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('cached panel polls perform no reads, including during a recovery hold', async () => {
+  const h = harness();
+  try {
+    await h.start();
+    const cached = () => h.plugin.__httpRequestHandler({ endpoint: 'view', method: 'GET', query: { cached: 'true' } });
     let mark = h.calls.length;
-    await h.event('stateUpdate', {});
-    await h.settle();
-    assert.deepEqual(reads(h, mark), snapshotPaths, 'one observation, and no duplicate snapshot');
+    assert.equal((await cached()).status, 200);
+    assert.deepEqual(reads(h, mark), []);
+    h.current = 1.2;
+    await h.wake();
+    assert.equal(h.status().held, 'external_change_detected');
     mark = h.calls.length;
-    await h.event('stateUpdate', {});
-    await h.event('stateUpdate', {});
+    assert.equal((await cached()).status, 200);
+    assert.deepEqual(reads(h, mark), [], 'periodic display refresh does not start a recovery review');
+    await h.view();
+    assert.ok(reads(h, mark).includes('/machine/calibration'), 'explicit Check again still reviews a hold');
+  } finally { h.plugin.onUnload(); }
+});
+
+test('startup while sleeping waits without calibration reads and arms on wake', async () => {
+  const clock = controlledClock(), timers = controlledTimers(clock), h = harness({ clock, timers });
+  try {
+    h.state = 'sleeping';
+    await h.start();
+    assert.equal(h.status().ready, false);
+    assert.ok(!reads(h, 0).includes('/machine/calibration'));
+    await timers.next();
+    assert.ok(!reads(h, 0).includes('/machine/calibration'));
+    h.state = 'idle';
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
-    assert.deepEqual(reads(h, mark), [], 'the cooldown keeps a chatty host from storming the controller');
-    clock.tick(2000);
+    assert.equal(h.status().ready, true);
+    assert.equal(h.status().held, null);
+  } finally { h.plugin.onUnload(); }
+});
+
+test('wake checks are serialized and repeated idle events never schedule more checks', async () => {
+  const h = harness();
+  try {
+    await h.start();
+    let mark = h.calls.length;
+    await h.wake();
+    assert.deepEqual(reads(h, mark), [...snapshotPaths, ...snapshotPaths], 'activation retains its no-write confirmation');
     mark = h.calls.length;
-    await h.event('stateUpdate', {});
-    await h.settle();
-    assert.deepEqual(reads(h, mark), snapshotPaths, 'the cooldown expires without a timer of its own');
+    for (let i = 0; i < 10; i++) {
+      h.clock.tick(3000);
+      await h.event('stateUpdate', { state: { state: 'idle' } });
+    }
+    assert.deepEqual(reads(h, mark), [], 'elapsed time never authorizes another check');
     let release;
     h.hook = u => { if (u.pathname.endsWith('/machine/calibration')) { h.hook = null; return new Promise(resolve => { release = resolve; }); } };
-    clock.tick(2000);
     mark = h.calls.length;
-    const first = h.event('stateUpdate', {});
+    const first = h.wake();
     await h.settle();
-    assert.equal(typeof release, 'function', 'the first observation is still reading');
-    const second = h.event('stateUpdate', {});
-    await second;
+    assert.equal(typeof release, 'function', 'the wake check is still reading');
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     release();
     await first;
-    await h.settle();
-    assert.deepEqual(reads(h, mark), snapshotPaths, 'an event that arrives mid-observation starts no second snapshot');
+    assert.deepEqual(reads(h, mark), [...snapshotPaths, ...snapshotPaths], 'telemetry during the check starts no additional activation');
   } finally { h.plugin.onUnload(); }
-  // A write awaiting its storage acknowledgement is never interleaved by an idle event.
-  const acked = harness({ clock: controlledClock(), shots: [shot('acked', 1.45, 2)] });
+  const acked = harness({ shots: [shot('acked', 1.45, 2)] });
   try {
     await acked.start();
     let hold = true;
     acked.holdAckWhere = () => { const holdThis = hold; hold = false; return holdThis; };
     const storing = acked.store('acked');
     await acked.waitAck();
-    clock.tick(3000);
-    const markAck = acked.calls.length;
-    await acked.event('stateUpdate', {});
+    const mark = acked.calls.length;
+    const waking = acked.wake();
     await acked.settle();
-    assert.deepEqual(reads(acked, markAck), [], 'the acknowledgement window is not interleaved by an observation');
+    assert.deepEqual(reads(acked, mark), [], 'wake waits behind the outstanding acknowledgement');
     acked.releaseAck();
     await storing;
-    await acked.settle();
+    await waking;
+    assert.equal(acked.status().held, null);
+    assert.equal(acked.posts.length, 1, 'wake does not resend a consumed command');
   } finally { acked.plugin.onUnload(); }
 });
 
@@ -4556,7 +4694,7 @@ test('repeated switches each move the context, and an old panel context can neve
     for (const [model, serialNumber, trigger] of [['DE1Pro', secondSerial, 'event'], ['DE1Plus', thirdSerial, 'view'], ['DE1Pro', serial, 'view']]) {
       clock.tick(3000);
       h.machine = { model, serialNumber };
-      if (trigger === 'event') { await h.event('stateUpdate', {}); await h.settle(); }
+      if (trigger === 'event') { await h.wake(); await h.settle(); }
       else { const served = await h.view(); assert.equal(served.context, h.status().context, 'the served panel context follows the observation'); }
       const s = h.status();
       assert.deepEqual(s.target, { model, serial: serialNumber });
@@ -4583,7 +4721,7 @@ test('a controller inventory read failure stops the skin and the served panel pr
     clock.tick(3000);
     // Only the inventory GET fails: the cached machine/info stays readable and unchanged, which is the stale-cache trap.
     h.response = u => u.pathname === '/api/v1/devices' ? { ok: false, status: 503, json: async () => ({}) } : null;
-    const routine = h.event('stateUpdate', {});
+    const routine = h.wake();
     await new Promise(resolve => setImmediate(resolve));
     for (let i = 0; i < 10 && timers.size; i++) await timers.next();
     await routine;
@@ -4625,7 +4763,7 @@ test('a transport id that changes inside one observation is discarded instead of
       return null;
     };
     clock.tick(3000);
-    await h.event('stateUpdate', {});
+    await h.wake();
     await h.settle();
     assert.equal(h.status().held, 'machine_changed');
     assert.equal(h.status().target, null, 'neither transport is trusted from an uncorrelated observation');
@@ -4643,7 +4781,7 @@ test('a routine observation that loses the host profile hash keeps the detected 
     assert.deepEqual(h.status().target, { model: 'DE1Pro', serial });
     clock.tick(3000);
     h.noProfileHash = true;
-    await h.event('stateUpdate', {});
+    await h.wake();
     await h.settle();
     const s = h.status();
     assert.equal(s.held, 'profile_identity_unavailable');
@@ -4670,7 +4808,7 @@ test('an observed disconnection clears readiness and the last target, and only C
     const before = h.status();
     clock.tick(3000);
     h.connection = 'disconnected';
-    await h.event('stateUpdate', {});
+    await h.wake();
     await h.settle();
     const lost = h.status();
     assert.equal(lost.ready, false);
@@ -4680,9 +4818,9 @@ test('an observed disconnection clears readiness and the last target, and only C
     assert.equal(lost.canRetryRead, true); assert.equal(lost.canSetMode, false);
     assert.equal(h.posts.length, 0);
     clock.tick(3000);
-    await h.event('stateUpdate', {});
+    await h.wake();
     await h.settle();
-    assert.equal(h.status().held, 'no_current_machine', 'a routine event never recovers a pause implicitly');
+    assert.equal(h.status().held, 'no_current_machine', 'wake never recovers a pause implicitly');
     h.connection = 'connected';
     const result = await h.recover({ action: 'retry_read', context: lost.context, profileKey: lost.profile.key });
     assert.equal(result.status, 200);
@@ -4701,7 +4839,7 @@ test('the same serial reporting another supported model moves the context and re
     const before = h.status(), posted = h.posts.length;
     clock.tick(3000);
     h.machine = { model: 'DE1Plus', serialNumber: serial };
-    await h.event('stateUpdate', {});
+    await h.wake();
     await h.settle();
     const s = h.status();
     assert.deepEqual(s.target, { model: 'DE1Plus', serial }, 'a model change on the same serial is a new target identity');

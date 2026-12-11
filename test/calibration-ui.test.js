@@ -15,12 +15,13 @@ function harness() {
       { reason: 'applied_verified', previous: .956, applied: .881, at: '2026-11-26T12:00:00Z' },
     ] };
   const h = { current: .881, info: { model: 'DE1Pro', serialNumber: 'target' }, device: { state: 'connected', available: true }, devices: null,
-    state, calls, pushes, reports, fail: false, hook: null, onReport: null };
+    state, calls, pushes, reports, machineState: 'idle', fail: false, hook: null, onReport: null };
   const factory = vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/ui.js'), 'utf8') + '\ncreateFlowCalibrationUI');
   h.ui = factory({ emit(name, data) { pushes.push({ name, data: JSON.parse(JSON.stringify(data)) }); } }, async route => {
     calls.push(route); if (h.hook) await h.hook(route);
     if (h.fail) throw new Error('offline');
     if (route === '/machine/info') return structuredClone(h.info);
+    if (route === '/machine/state') return { state: { state: h.machineState } };
     if (route === '/devices') return structuredClone(h.devices || [{ name: 'DE1 machine', id: 'usb-' + h.info.serialNumber, type: 'machine',
       state: h.device.state, available: h.device.available }]);
     return { flowMultiplier: h.current };
@@ -51,12 +52,28 @@ test('Brew line shows last-read machine value, never fitted target; skin/page do
 test('fresh card reading brackets info/devices/calibration/info with a closing inventory, preserves controller state and exposes target separately', async () => {
   const h = harness(), before = JSON.stringify(h.state);
   h.current = .95; const m = await h.model();
-  assert.deepEqual(h.calls, ['/machine/info', '/devices', '/machine/calibration', '/machine/info', '/devices'],
+  assert.deepEqual(h.calls, ['/machine/info', '/devices', '/machine/state', '/machine/calibration', '/machine/info', '/devices'],
     'the panel closes its own inventory bracket before claiming a current machine');
   assert.equal(m.value, .95); assert.equal(m.lastTarget, .881344);
   assert.equal(m.outsideUpdater, true);
   assert.equal(JSON.stringify(h.state), before);
   assert.match(h.skin().surfaces[0].text, /0\.950/);
+});
+
+test('an open panel does not poll calibration while the machine sleeps', async () => {
+  const h = harness();
+  await h.model();
+  h.machineState = 'sleeping';
+  const mark = h.calls.length, reports = h.reports.length;
+  for (let i = 0; i < 3; i++) {
+    const m = await h.model();
+    assert.equal(m.value, null, 'the previous value is not presented as a fresh reading');
+    assert.match(m.notice, /sleeping/);
+  }
+  assert.ok(!h.calls.slice(mark).includes('/machine/calibration'));
+  assert.equal(h.reports.length, reports, 'sleep is not a lost-connection report');
+  h.machineState = 'idle';
+  assert.equal((await h.model()).value, h.current);
 });
 
 test('failed reads and wrong/replaced machines cannot masquerade as current verified values', async () => {
@@ -149,7 +166,7 @@ function browser(h = harness()) {
     Object.defineProperty(elements[match[1]], 'innerHTML', { set() { throw new Error('Never inject remote HTML'); } });
   }
   const messages = [], events = {}, documentEvents = {}, timers = [];
-  const b = { reads: 0, offline: false, cleared: false, failCommand: false, commands: [], recoveries: [], identities: [],
+  const b = { reads: 0, viewQueries: [], offline: false, cleared: false, failCommand: false, commands: [], recoveries: [], identities: [],
     model: { value: .75, mode: 'Auto', readAt: '2026-11-26T12:00:00Z',
       lastTarget: .76, lastApplied: .75, coverage: 4.5, shotId: '<img onerror=bad()>', warnings: ['timing_sensitive'],
       warningText: ['Flow timing may affect the estimate.'], resultText: 'The new value was checked on the machine.', supportCode: 'applied_verified',
@@ -197,12 +214,23 @@ function browser(h = harness()) {
           value: b.model.value }) };
       }
       assert.equal(route, '/api/v1/plugins/test/view'); assert.equal(init.method, 'GET');
+      b.viewQueries.push(new URL(url).search);
       if (b.offline) throw new Error('offline');
       return { ok: true, json: async () => structuredClone(b.model) };
     },
   });
   return Object.assign(b, { elements, messages, events, documentEvents, timers });
 }
+
+test('panel timers request only the cached view; opening and Check again still request fresh reads', async () => {
+  const b = browser();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(b.viewQueries, ['']);
+  await b.timers[0]();
+  assert.deepEqual(b.viewQueries, ['', '?cached=true']);
+  await b.elements.refresh.listeners.click();
+  assert.equal(b.viewQueries.at(-1), '');
+});
 
 test('browser card signals ready/size, renders fresh values safely, clears failed reads and cleans up polling', async () => {
   const b = browser(), { elements, messages, events, documentEvents, timers } = b;

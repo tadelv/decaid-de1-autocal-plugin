@@ -2076,9 +2076,10 @@ test('an ordinary ready-runtime hold still starts a new skip episode and keeps r
   const clock = controlledClock(), h = harness({ clock });
   const machine = 's:' + serial;
   async function loseConnection() {
-    clock.tick(2500); // past the observation cooldown
+    clock.tick(2500);
     h.connection = 'disconnected';
-    await h.event('stateUpdate', {});
+    await h.event('stateUpdate', { state: { state: 'sleeping' } });
+    await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     assert.equal(h.status().held, 'no_current_machine', 'a lost machine still pauses the runtime');
     assert.equal(h.status().ready, false);

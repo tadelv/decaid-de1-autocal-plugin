@@ -453,8 +453,12 @@ function harness() {
       await plugin.onEvent({ name: 'workflowUpdated', payload: structuredClone(payload) });
     },
     async select(workflow) { await h.emit(workflow); },
-    // A routine host event is what makes an idle switch observable at all; the panel's own read is the other trigger.
-    async observe() { h.tick(); await plugin.onEvent({ name: 'stateUpdate', payload: {} }); },
+    // A wake transition requests a fresh check; repeated idle telemetry does not.
+    async observe() {
+      h.tick();
+      await plugin.onEvent({ name: 'stateUpdate', payload: { state: { state: 'sleeping' } } });
+      await plugin.onEvent({ name: 'stateUpdate', payload: { state: { state: 'idle' } } });
+    },
     async settle(ticks = 60) { for (let i = 0; i < ticks; i++) await new Promise(resolve => setImmediate(resolve)); },
   };
   const host = { log(message) { logs.push(String(message)); }, storage(command) {

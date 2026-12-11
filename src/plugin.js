@@ -14,6 +14,7 @@ function createPlugin(host) {
   var workflowCheck = null, workflowRevision = 0, recovering = false, recovery = null;
   var consentEpoch = 0, observed = null, consentedMode = null;
   var lastSnapshot = 0, observing = false, observeCooldown = 2000;
+  var sleeping = false;
   // Minimum spacing between event-driven startup rechecks: a machine can emit many events per second while a
   // replacement waits, and each recheck is a complete observation.
   var STARTUP_EVENT_INTERVAL = 500;
@@ -160,7 +161,7 @@ function createPlugin(host) {
   }
   function range(n) { return typeof n === 'number' && isFinite(n) && n >= 0.35 && n <= 2; }
   function grid(n) { return range(n) && Math.abs(n - Math.round(n * 1000) / 1000) < 1e-9; }
-  function safe(s) { return ['idle', 'heating', 'preheating', 'sleeping'].indexOf(s && s.state) >= 0; }
+  function safe(s) { return ['idle', 'heating', 'preheating'].indexOf(s && s.state) >= 0; }
   function key(profile) {
     if (!profile || typeof profile.title !== 'string' || !Array.isArray(profile.steps) || !profile.steps.length) throw new Error('invalid_program');
     return 'p:' + canonicalize({ title: profile.title, version: profile.version, steps: profile.steps });
@@ -513,10 +514,8 @@ function createPlugin(host) {
     note('target_changed', { model: next.model, serial: next.serial });
     if (!held && enabled && !stopped) serialized(arm);
   }
-  // A new target is observed by more than the next write: an idle machine event or the panel's own read may ask the
-  // controller to look again, so a healthy A -> B switch is followed without a mode action. Both triggers share one
-  // cooldown and never overlap, so a chatty host or a polling panel cannot start a snapshot storm, and the
-  // observation runs on the same serialized chain as every write and acknowledgement.
+  // The panel may ask for target discovery on a mismatch. Routine telemetry never requests a snapshot;
+  // waking instead checks the active profile on the same serialized chain as writes and acknowledgements.
   function canObserve() {
     return enabled && hydrated && !stopped && ready && !held && !pending &&
       !controlBusy && !recovering && !waiting && !workflowCheck && !observing;
@@ -529,11 +528,13 @@ function createPlugin(host) {
     target = null; generation++; pending = null; recovery = null; ready = false;
     hold(reason);
   }
-  function observeNow() {
-    if (!canObserve() || Date.now() - lastSnapshot < observeCooldown) return null;
+  function observeNow(wake) {
+    if (!wake && (!canObserve() || Date.now() - lastSnapshot < observeCooldown)) return null;
     observing = true;
-    return serialized(function () {
-      return snapshot().catch(function (error) {
+    return serialized(async function () {
+      await settleWorkflow();
+      if (wake && !alive(generation)) return;
+      var s = await snapshot(true).catch(function (error) {
         if (error.cancelledRead || stopped) return;
         var reason = String(error.message || error);
         // A host that stops reporting a usable profile identity is an unsupported host, not a lost machine: the target
@@ -546,6 +547,9 @@ function createPlugin(host) {
         }
         lost(reason);
       });
+      if (!wake || !s || !alive(generation)) return;
+      if (pending) return apply({ pending: pending, snapshot: s });
+      return activate(generation, s);
     }).then(function () {
       // A switch queues its arming pass on the same chain. The caller is answered only once that pass has finished,
       // so a panel that asked for the observation never renders a half-bound controller.
@@ -561,8 +565,8 @@ function createPlugin(host) {
     if (observation && observation.machine && same(target, observation.machine)) return null;
     return observeNow();
   }
-  function snapshot() { return readWithRetry(readSnapshot); }
-  async function readSnapshot() {
+  function snapshot(awakeOnly) { return readWithRetry(function () { return readSnapshot(awakeOnly); }); }
+  async function readSnapshot(awakeOnly) {
     lastSnapshot = Date.now();
     var device = await inventory();
     var info = await get('/machine/info');
@@ -575,6 +579,8 @@ function createPlugin(host) {
     var programKey = key(workflow && workflow.profile);
     if (hash === null) exactName(workflow.profile.title);
     var machineState = await get('/machine/state');
+    // Background work waits for wake. Dispatch/read-back safety checks still take complete fresh snapshots.
+    if (awakeOnly && machineState.state && machineState.state.state === 'sleeping') { sleeping = true; return null; }
     var calibration = await get('/machine/calibration');
     var closing = identity(await get('/machine/info'));
     // An identity or inventory id that moved inside one observation is discarded: neither machine is trusted from a
@@ -644,7 +650,8 @@ function createPlugin(host) {
   }
   async function arm() {
     if (!enabled || stopped || held) return;
-    var token = generation, s = await snapshot();
+    var token = generation, s = await snapshot(true);
+    if (!s) throw new Error('enable_only_while_idle');
     // A retained write intent owns the pause. It is reported rather than cleared, moved or resent, and the read above
     // is what keeps the detected target visible while it is held.
     if (db.pending !== null) throw new Error('unresolved_write_intent');
@@ -731,13 +738,14 @@ function createPlugin(host) {
   function noWrite(p, s) {
     return p.kind === 'learning' ? Math.abs(Math.round(p.target * 1000) - Math.round(s.value * 1000)) < 10 : p.target === s.value;
   }
-  // `initial` is only ever the reading an immediate activation planned a write from, paired with the authorization
-  // that activation installed. It is a per-invocation value; retries, shots and learning pass nothing and read fresh.
+  // `initial` is a fresh reading from an immediate activation or wake check, paired with its authorization.
+  // It is never a cached reading; other retries, shots and learning pass nothing and read fresh.
   async function apply(initial) {
     var p = pending;
     if (!p || !alive(p.token)) return;
     if (initial && initial.pending !== p) initial = null;
-    var s = initial ? initial.snapshot : await snapshot();
+    var s = initial ? initial.snapshot : await snapshot(true);
+    if (!s) { note('deferred_busy', { shotId: p.shotId }); return; }
     if (!await check(s, p.token, p)) return;
     // The check awaited: only the authorization captured here may exit early, stage an intent or be consumed.
     if (!alive(p.token) || pending !== p) return;
@@ -851,10 +859,11 @@ function createPlugin(host) {
       target: fit.multiplier, shotId: id, kind: 'learning' };
     await apply();
   }
-  async function activate(token) {
+  async function activate(token, initial) {
     if (!alive(token)) return;
     var original = activeKey, owned = pending;
-    var s = await snapshot();
+    var s = initial || await snapshot(true);
+    if (!s) return;
     if (!await check(s, token, { key: activeKey, serial: s.serial, hash: activeHash })) return;
     // The check awaited: a controller or profile change since that reading must not install an authorization, and
     // neither may a continuation whose authorization slot has since been taken by a newer one.
@@ -1507,6 +1516,10 @@ function createPlugin(host) {
     onUnload: stop,
     onEvent: function (event) {
       if (!event || stopped) return;
+      var state = event.name === 'stateUpdate' && event.payload && event.payload.state && event.payload.state.state;
+      var woke = state === 'idle' && sleeping;
+      if (state === 'sleeping') sleeping = true;
+      else if (state === 'idle') sleeping = false;
       if (event.name === 'storageWrite') {
         if (waiting && event.payload && event.payload.writeToken === waiting.token) {
           clearTimeout(waiting.timer); var resolve = waiting.resolve; waiting = null; resolve();
@@ -1553,18 +1566,19 @@ function createPlugin(host) {
         var id = String(event.payload.id), epoch = generation;
         return serialized(function () { return inspect(id, epoch); });
       }
-      if (event.name === 'stateUpdate' && pending && !retryQueued && Date.now() - lastRetry >= 500) {
+      if (woke) return observeNow(true);
+      if (event.name === 'stateUpdate' && (!state || safe({ state: state })) && !sleeping && pending && !retryQueued && Date.now() - lastRetry >= 500) {
         retryQueued = true; lastRetry = Date.now();
         // An explicit wrapper: serialized work is handed its predecessor's fulfillment value, which is never a reading.
         return serialized(function () { return apply(); }).finally(function () { retryQueued = false; });
       }
-      // An idle machine with no authorization to run is still a chance to notice a different connected DE1.
-      if (event.name === 'stateUpdate') return observeNow();
+      // Repeated state/substate/temperature updates do not request calibration reads.
     },
     __httpRequestHandler: function (request) {
       if (request.endpoint === 'mode') return modeRequest(request);
       if (request.endpoint === 'recover') return recoverRequest(request);
-      if (request.endpoint === 'view' && (!request.method || request.method === 'GET') && held && (db.pending || canReviewCurrent())) return reviewRecovery(request);
+      if (request.endpoint === 'view' && (!request.method || request.method === 'GET') &&
+          !(request.query && request.query.cached === 'true') && held && (db.pending || canReviewCurrent())) return reviewRecovery(request);
       var display = ui.handle(request);
       if (display) return display;
       return { requestId: request.requestId, status: request.endpoint === 'status' ? 200 : 404,
