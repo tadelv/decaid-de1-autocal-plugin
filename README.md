@@ -2,11 +2,11 @@
 
 A [Decaid](https://decentespresso.com/docs/how_to_install_skins_or_plugins_on_decaid) plugin for a Decent DE1. It brings the displayed scale weight-flow and machine water-flow lines closer by adjusting the machine's **flow-estimate multiplier** between shots, and it can keep one multiplier per profile that you choose by hand.
 
-**It changes the machine's calibration, which can affect flow-controlled extraction — not only the chart.** Use it between shots with the machine idle, and wait for each change to finish before starting the next shot. Its checks cannot cancel a change already queued by Decaid. Source/package version: **2.1.0**.
+**It changes the machine's calibration, which can affect flow-controlled extraction — not only the chart.** Use it between shots with the machine idle, and wait for each change to finish before starting the next shot. Its checks cannot cancel a change already queued by Decaid. Source/package version: **2.1.1**.
 
-**Source is not a published release.** This README describes 2.1.0. Check [published releases](https://github.com/tadelv/decaid-de1-autocal-plugin/releases/latest) and that version's release notes before installing; Git installation fetches the latest published release, not this source branch.
+**Source is not a published release.** This README describes 2.1.1. Check [published releases](https://github.com/tadelv/decaid-de1-autocal-plugin/releases/latest) and that version's release notes before installing; Git installation fetches the latest published release, not this source branch.
 
-New here? Start at [Installation and setup](#installation-and-setup). Updating from 2.0.x? Read the [2.1.0 release notes](docs/RELEASE-2.1.0.md) for the automatic update contract and the machine/Manual identity changes; installing or reloading needs no operator procedure. The [2.0.4 release record](docs/RELEASE-2.0.4.md) is historical; current source setup is governed by this README and the [UI details](docs/UI.md).
+New here? Start at [Installation and setup](#installation-and-setup). Updating from 2.1.0? Read the [2.1.1 release notes](docs/RELEASE-2.1.1.md) for quieter calibration checks and sleep-aware recovery. Updating from 2.0.x? Read the [2.1.0 release notes](docs/RELEASE-2.1.0.md) for the automatic update contract and the machine/Manual identity changes; installing or reloading needs no operator procedure. The [2.0.4 release record](docs/RELEASE-2.0.4.md) is historical; current source setup is governed by this README and the [UI details](docs/UI.md).
 
 ## Installation and setup
 
