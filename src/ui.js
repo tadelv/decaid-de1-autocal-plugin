@@ -80,6 +80,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       (r.action === 'accept_current' ? ' Confirm this machine and value to resume; no calibration command is sent.'
         : ' Confirm only after checking that the previous change has finished; no calibration command is sent.');
     var messages = { machine_busy: 'Wait until the machine is idle, then tap Check again.', recovery_busy: 'Wait for the current operation to finish, then tap Check again.',
+      machine_sleeping: 'Wake the DE1, then tap Check again. The calibration pause stays in place.',
       wrong_machine: 'Reconnect the DE1 that holds the paused change before reviewing recovery.',
       prepared_profile_mismatch: 'A recovery for ' + (r.preparedProfileTitle || 'another profile') + ' is already prepared. Select ' +
         (r.preparedProfileTitle || 'that profile') + ' to finish it; nothing was changed here.' };

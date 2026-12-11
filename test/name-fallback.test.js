@@ -789,7 +789,6 @@ test('name compatibility keeps Manual ownership per machine and never inherits i
     // The other DE1 runs first, so its own first visit is what the switch observes: Automatic, nothing sent.
     clock.tick(3000);
     h.machine = { model: 'DE1Pro', serialNumber: otherSerial };
-    await h.event('stateUpdate', { state: { state: 'sleeping' } });
     await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     let s = h.status();
@@ -803,7 +802,6 @@ test('name compatibility keeps Manual ownership per machine and never inherits i
     // Back on the first machine its Manual choice is recalled, and the machine already matches.
     clock.tick(3000);
     h.machine = { model: 'DE1Pro', serialNumber: serial };
-    await h.event('stateUpdate', { state: { state: 'sleeping' } });
     await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     s = h.status();

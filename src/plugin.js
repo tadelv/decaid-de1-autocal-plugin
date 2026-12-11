@@ -514,8 +514,8 @@ function createPlugin(host) {
     note('target_changed', { model: next.model, serial: next.serial });
     if (!held && enabled && !stopped) serialized(arm);
   }
-  // The panel may ask for target discovery on a mismatch. Routine telemetry never requests a snapshot;
-  // waking instead checks the active profile on the same serialized chain as writes and acknowledgements.
+  // Routine telemetry checks only identity/inventory, under the existing cooldown and single-flight gate.
+  // A changed target queues normal arming; waking checks calibration on the same serialized chain.
   function canObserve() {
     return enabled && hydrated && !stopped && ready && !held && !pending &&
       !controlBusy && !recovering && !waiting && !workflowCheck && !observing;
@@ -534,7 +534,7 @@ function createPlugin(host) {
     return serialized(async function () {
       await settleWorkflow();
       if (wake && !alive(generation)) return;
-      var s = await snapshot(true).catch(function (error) {
+      var s = await (wake ? snapshot(true) : readWithRetry(readTarget)).catch(function (error) {
         if (error.cancelledRead || stopped) return;
         var reason = String(error.message || error);
         // A host that stops reporting a usable profile identity is an unsupported host, not a lost machine: the target
@@ -564,6 +564,14 @@ function createPlugin(host) {
     if (!canObserve()) return null;
     if (observation && observation.machine && same(target, observation.machine)) return null;
     return observeNow();
+  }
+  async function readTarget() {
+    lastSnapshot = Date.now();
+    var device = await inventory();
+    var seen = identity(await get('/machine/info'));
+    var closing = identity(await get('/machine/info'));
+    if (await inventory() !== device || !same(seen, closing)) throw new Error('machine_changed');
+    observeTarget(seen);
   }
   function snapshot(awakeOnly) { return readWithRetry(function () { return readSnapshot(awakeOnly); }); }
   async function readSnapshot(awakeOnly) {
@@ -1145,7 +1153,9 @@ function createPlugin(host) {
     if (enabled && !stopped && hydrated && held && (db.pending || canReviewCurrent())) {
       try {
         await settleWorkflow();
-        var s = await snapshot(); syncProfile(s);
+        var s = await snapshot(true);
+        if (!s) throw new Error('machine_sleeping');
+        syncProfile(s);
         var intent = db.pending, m = record(s), manual = m ? ownedManual(m, s) : undefined;
         var mode = manual === undefined ? 'auto' : 'manual';
         // A differing read-back is no longer a blocking reason: the explicit reload request accepts it.
@@ -1572,7 +1582,7 @@ function createPlugin(host) {
         // An explicit wrapper: serialized work is handed its predecessor's fulfillment value, which is never a reading.
         return serialized(function () { return apply(); }).finally(function () { retryQueued = false; });
       }
-      // Repeated state/substate/temperature updates do not request calibration reads.
+      if (event.name === 'stateUpdate') return observeNow();
     },
     __httpRequestHandler: function (request) {
       if (request.endpoint === 'mode') return modeRequest(request);

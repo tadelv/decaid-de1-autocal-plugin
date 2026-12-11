@@ -2078,7 +2078,6 @@ test('an ordinary ready-runtime hold still starts a new skip episode and keeps r
   async function loseConnection() {
     clock.tick(2500);
     h.connection = 'disconnected';
-    await h.event('stateUpdate', { state: { state: 'sleeping' } });
     await h.event('stateUpdate', { state: { state: 'idle' } });
     await h.settle();
     assert.equal(h.status().held, 'no_current_machine', 'a lost machine still pauses the runtime');
