@@ -221,3 +221,7 @@ An operator-authorized release tag must match the manifest version with an optio
 The earlier Design and Implementation Plan describe 1.x and remain historical references. The current behavior and limitations are documented here, in the UI notes and regression tests.
 
 </details>
+
+## License
+
+Auto Flow Calibration is licensed under the GNU General Public License, version 3 only (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full text.
