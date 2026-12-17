@@ -75,6 +75,5 @@ export function identityWarning(shot, view) {
     warnings.push('This shot is from a different machine.');
   }
   if (!validHash(hash)) warnings.push('The original profile version is unverified.');
-  else if (hash !== view.profileHash) warnings.push('This shot uses a different profile version.');
   return warnings.join(' ');
 }

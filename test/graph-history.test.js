@@ -31,13 +31,15 @@ test('history reads only the requested page and shot, including non-ASCII profil
   ]);
 });
 
-test('historical profile and machine discrepancies are shown even when names match', async () => {
+test('a different historical profile version is silent while missing data and machine mismatches still warn', async () => {
   const { identityWarning } = await import('../src/graph/calibration.mjs');
   const view = { target: { model: 'DE1Plus', serial: '123' }, profileHash: 'profile:0123456789abcdef0123' };
   const machine = { provenanceStatus: 'captured', model: 'DE1Plus', serialNumber: '123' };
   assert.equal(identityWarning({ machine, hash: view.profileHash }, view), '');
   assert.match(identityWarning({}, view), /unverified/);
-  const warning = identityWarning({ machine: { ...machine, serialNumber: '456' }, hash: 'profile:00000000000000000000' }, view);
-  assert.match(warning, /different machine/);
-  assert.match(warning, /different profile version/);
+  assert.equal(identityWarning({ machine }, view), 'The original profile version is unverified.');
+  const hash = 'profile:00000000000000000000';
+  assert.equal(identityWarning({ machine, hash }, view), '');
+  const otherMachine = { ...machine, serialNumber: '456' };
+  assert.equal(identityWarning({ machine: otherMachine, hash }, view), 'This shot is from a different machine.');
 });

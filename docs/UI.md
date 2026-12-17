@@ -13,7 +13,7 @@ The Brew multiplier and Manual/Auto controls belong to the **original `auto-flow
 - **Current** is the machine reading when the graph opened. The slider starts there and **Reset** returns to it. Percentages compare both values with that reading. The green trace scales the recorded machine flow by the slider value divided by **Recorded**. Orange is scale flow. The dashed trace is the original machine flow.
 - **Suggested** uses the highlighted interval. The editor prefers a steady interval of at least 2.5 seconds in the last extraction stage. It multiplies **Recorded** by the median scale-to-machine flow ratio over one-second windows spaced half a second apart. The blue boundaries can be dragged or adjusted with arrow keys. Editing the interval updates the suggestion and leaves the slider alone until **Preview**.
 - A missing or unstable signal, frozen readings, disagreement with weight gain, sensitivity to scale delay or an out-of-range estimate can prevent a suggestion. The editor explains why. The displayed timestamps stay unchanged. These checks are independent of Auto learning.
-- Check warnings about missing data, another machine or a different recipe version before applying. The active profile and connected machine remain the target. A stale draft requires **Check again** and a fresh review.
+- Check warnings about missing data or another machine before applying. The active profile and connected machine remain the target. A stale draft requires **Check again** and a fresh review.
 
 ## Historical screenshots
 
