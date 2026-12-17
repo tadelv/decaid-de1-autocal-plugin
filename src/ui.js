@@ -114,6 +114,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     var skipped = s.shotsSkippedWhilePaused || { active: !!s.held, count: 0, lastShotId: null, lastAt: null };
     var startup = s.startup || null;
     var remembered = profile && typeof profile.rememberedManual === 'number' ? profile.rememberedManual : null;
+    var modeNotice = !!(s.held || s.stopped || !s.enabled || startup || !s.ready || s.unresolvedIntent || s.pending || (manual && profile.awaitingApply));
     var mode = s.held ? 'Calibration paused' : s.stopped ? 'Calibration stopped' : !s.enabled ? 'Calibration is off'
       : startup ? 'Waiting for a safe startup — resumes automatically'
       : !s.ready ? 'Connecting to your machine…' : s.unresolvedIntent ? 'Checking the last change…'
@@ -166,7 +167,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         'value, two profiles with the same name share that value, and a renamed profile starts Automatic while the old ' +
         'name keeps its own value. Update Decaid to match the exact profile content instead.';
     }
-    return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, controlsHelp: help, notice: notice,
+    return { value: value, readAt: cache.readAt, error: unavailable, mode: mode, modeNotice: modeNotice, controlsHelp: help, notice: notice,
       target: detected ? { model: detected.model, serial: detected.serial } : null,
       lastDetected: lastDetected ? { model: lastDetected.model, serial: lastDetected.serial } : null,
       targetText: detected ? 'Detected DE1: ' + (detected.model ? detected.model + ' · ' : '') + detected.serial : 'No current DE1 detected',
@@ -292,30 +293,33 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     var dark = request.query && request.query.theme === 'dark';
     var returnTo = request.query && request.query.returnTo;
     if (typeof returnTo !== 'string' || !/^https?:\/\//i.test(returnTo)) returnTo = '';
-    var colors = dark ? '--bg:#1f2328;--fg:#f2f2f2;--muted:#aab3bd;--line:#434950;--button:#30363e'
-      : '--bg:#fff;--fg:#121212;--muted:#59636e;--line:#dce1e6;--button:#eef0f2';
     return { requestId: request.requestId, status: 200,
       headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': frameAncestors(request) },
       body: '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Flow calibration</title>' +
-        '<style>html,body{margin:0;background:transparent;font-family:Inter,system-ui,sans-serif}' +
-        '.card{' + colors + ';box-sizing:border-box;width:440px;max-width:100vw;max-height:100vh;overflow:auto;padding:20px;background:var(--bg);color:var(--fg);border-radius:16px;box-shadow:0 8px 32px #0004}' +
-        'h1{font-size:24px;margin:0 0 6px;line-height:1.2}.muted{color:var(--muted);font-size:15px;line-height:1.45;margin:0}.value{font-size:56px;line-height:1.15;font-weight:700;letter-spacing:-2px;margin:12px 0 0;font-variant-numeric:tabular-nums}' +
-        '#mode{margin:12px 0;font-size:17px;font-weight:600}dl{margin:0}dl>div{display:flex;justify-content:space-between;gap:16px;padding:8px 0;border-top:1px solid var(--line);font-size:17px}dt{color:var(--muted)}dd{margin:0;text-align:right;overflow-wrap:anywhere;min-width:0}' +
-        'form{margin:12px 0}label{display:block;font-size:15px;margin-bottom:8px}.controls{display:grid;grid-template-columns:64px minmax(75px,1fr) minmax(100px,1.4fr);gap:8px}input{min-width:0;width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--fg);padding:8px;font:18px Inter,system-ui,sans-serif}button:disabled,input:disabled{opacity:.55;cursor:default}#action-message:empty{display:none}#action-message{margin-top:8px}#recovery-panel{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px}#recovery-confirm{width:auto;margin-right:8px}#recovery-panel[hidden]{display:none}' +
-        '#message{margin-top:8px}#message:empty{display:none}#identity-panel{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px}#identity-panel[hidden]{display:none}#identity-panel button{width:100%;margin-top:8px}details{margin-top:8px}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-size:16px}summary::before{content:"›";font-size:22px;margin-right:8px}details[open]>summary::before{transform:rotate(90deg)}footer{margin-top:12px}nav{display:flex;gap:12px;margin-top:14px;position:sticky;bottom:0;background:var(--bg);padding-top:8px}button{flex:1;min-height:48px;padding:10px;border:0;border-radius:12px;background:var(--button);color:var(--fg);font:600 17px Inter,system-ui,sans-serif;cursor:pointer}button:focus-visible{outline:3px solid currentColor;outline-offset:3px}</style></head><body>' +
-        '<section class="card" id="card" aria-labelledby="heading"><h1 id="heading">Flow calibration</h1><p class="muted">Flow multiplier on your machine</p><p class="muted" id="profile-title"></p>' +
+        '<style>' + FLOW_PANEL_CSS + '</style></head><body>' +
+        '<section class="card' + (dark ? ' dark' : '') + '" id="card" aria-labelledby="heading"><h1 id="heading">Flow calibration</h1><p class="muted">Flow multiplier on your machine</p><p class="muted" id="profile-title"></p>' +
         '<div class="value" id="value">—</div><p class="muted" id="target-machine">No current DE1 detected</p><p class="muted" id="read-time">Checking your machine…</p><p id="mode" role="status" aria-live="polite"></p>' +
-        '<form id="override-form"><label for="manual-value">Manual value (0.350–2.000)</label><div class="controls"><button type="button" id="use-auto">Auto</button><input id="manual-value" type="text" inputmode="decimal" autocomplete="off" maxlength="8" aria-label="Manual value, 0.350 to 2.000"><button type="submit" id="set-manual">Use manual</button></div></form>' +
+        '<form id="override-form" aria-label="Calibration mode">' +
+        '<label class="choice"><input type="radio" name="mode" id="use-auto" value="auto"><span><strong>Auto</strong><span class="muted">Adjust after each usable shot.</span></span></label>' +
+        '<label class="choice"><input type="radio" name="mode" id="use-manual" value="manual"><span><strong>Manual</strong><span class="muted">Enter 0.350–2.000 or calculate from a shot.</span></span></label>' +
+        '<div class="controls"><input id="manual-value" type="text" inputmode="decimal" autocomplete="off" maxlength="8" aria-label="Manual value, 0.350 to 2.000">' +
+        '<button type="button" id="from-shot"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 18 7-9 5 5 6-9"/><circle cx="3" cy="18" r="1.5"/><circle cx="10" cy="9" r="1.5"/><circle cx="15" cy="14" r="1.5"/><circle cx="21" cy="5" r="1.5"/></svg>From shot</button></div></form>' +
+        '<p id="graph-warning" role="status"></p>' +
         '<p class="muted" id="control-help">Auto starts from the value your machine shows now, then uses new shots.</p><p class="muted" id="action-message" role="status" aria-live="polite"></p>' +
         '<section id="identity-panel" hidden aria-labelledby="identity-heading"><h2 id="identity-heading">Optional: an old title-keyed value</h2><p id="identity-summary"></p><p id="identity-values"></p><button type="button" id="identity-manual">Keep the saved value in Manual</button><button type="button" id="identity-auto">Use Automatic for this profile version</button><p class="muted">This only saves your choice for this exact profile content on this machine. No calibration command is sent.</p></section>' +
         '<section id="recovery-panel" hidden aria-labelledby="recovery-heading"><h2 id="recovery-heading">Review the paused change</h2><p id="recovery-summary"></p><p id="recovery-values"></p><label><input id="recovery-confirm" type="checkbox"> <span id="recovery-confirm-text">I checked this machine and value, and the previous change has finished.</span></label><button type="button" id="recover" disabled>Keep current value</button></section>' +
+        '<button type="button" id="refresh"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 5v6h-6M4 19v-6h6M5 8a8 8 0 0 1 14.8 2M19 16a8 8 0 0 1-14.8-2"/></svg>Check again</button>' +
         '<details id="fit-details"><summary>More details</summary><dl><div><dt>Profile identity</dt><dd id="identity">—</dd></div><div><dt>Manual owner</dt><dd id="owner">—</dd></div><div><dt>Verification checks</dt><dd id="verification">—</dd></div><div><dt>Last suggested value</dt><dd id="target">—</dd></div><div><dt>Last value set</dt><dd id="applied">—</dd></div><div><dt>Shot data used</dt><dd id="coverage">—</dd></div><div><dt>Shot</dt><dd id="shot">—</dd></div><div><dt>Data notes</dt><dd id="warnings">—</dd></div><div><dt>Last update</dt><dd id="result">—</dd></div><div><dt>Support code</dt><dd id="support-code">—</dd></div></dl>' +
         '<footer class="muted">This changes the machine’s flow estimate, not the profile’s flow target. The plugin uses the DE1 that is connected when it reads the machine; there is no serial number to enter. Trial version: wait for a change to finish before starting another shot. A change already sent to the machine cannot be cancelled. Check again can retry connection reads or offer to keep the current value in the profile’s Auto or Manual mode without sending a calibration command. An unresolved write still needs confirmation that the previous change finished. A saved Manual value follows the exact profile content on this DE1: renaming keeps it, editing the recipe runs the new content version as Automatic until you choose otherwise, and profiles with the same name but different content never share it. If Decaid does not report a profile content hash at all, the exact profile name is used instead: editing without renaming keeps the value, the same name shares it, and a rename starts the new name in Automatic while the old name keeps its own value.</footer></details>' +
         '<p class="muted" id="message"></p>' +
-        '<nav><button type="button" id="refresh">Check again</button><button type="button" id="close">Close</button></nav></section>' +
-        '<script>(' + pageClient.toString() + ')(' + scriptJson(model()) + ',' + scriptJson(returnTo) + ');</script></body></html>' };
+        '<nav><button type="button" id="close">Cancel</button><button type="submit" form="override-form" id="apply-mode">Apply</button></nav></section>' +
+        FLOW_EDITOR.template + '<script>(' + pageClient.toString() + ')(' + scriptJson(model()) + ',' +
+        scriptJson(returnTo) + ',' + FLOW_EDITOR.script + ',' + dark + ');</script></body></html>' };
   }
-  function pageClient(initial, returnTo) {
+  function pageClient(initial, returnTo, openEditor, dark) {
+    var card = document.getElementById('card'), editor = null, refreshAfterEdit = false;
+    var automatic = document.getElementById('use-auto'), manual = document.getElementById('use-manual');
+    var input = document.getElementById('manual-value'), fromShot = document.getElementById('from-shot');
     var stopped = false, busy = false, controller = null, interval = null, changing = false, dirty = false, edit = null, latest = null, mustRefresh = false, recoveryConsent = null;
     function text(id, value) { var el = document.getElementById(id); if (el.textContent !== value) el.textContent = value; }
     // The copy of the identity a draft was typed against. The controller can decline this panel's own observation
@@ -323,13 +327,20 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     function detectedKey(m) { return m && m.target ? m.target.model + '\u0000' + m.target.serial : null; }
     function multiplier(n) { return typeof n === 'number' && isFinite(n) && n > 0 ? '×' + n.toFixed(3) : '—'; }
     function post(message) { if (window.parent !== window) window.parent.postMessage(message, '*'); }
-    function size() { if (stopped) return; var card = document.getElementById('card'), box = card.getBoundingClientRect(); post({ type: 'streamline:size', width: Math.ceil(box.width), height: Math.ceil(card.scrollHeight || box.height) }); }
+    function size() {
+      if (stopped) return;
+      if (editor) return post({ type: 'streamline:size', width: 1100, height: 760 });
+      var box = card.getBoundingClientRect();
+      post({ type: 'streamline:size', width: Math.ceil(box.width), height: Math.ceil(card.scrollHeight || box.height) });
+    }
     function buttons() {
       var allowed = latest && latest.canSetMode && !changing && !mustRefresh;
       document.getElementById('refresh').disabled = changing || busy;
-      document.getElementById('manual-value').disabled = !allowed;
-      document.getElementById('set-manual').disabled = !allowed || busy;
-      document.getElementById('use-auto').disabled = !allowed || busy;
+      automatic.disabled = manual.disabled = !allowed;
+      input.disabled = !allowed || !manual.checked;
+      fromShot.disabled = input.disabled || busy || !latest.target || !latest.profile || !latest.profile.title;
+      document.getElementById('apply-mode').disabled = !allowed || busy || !!editor;
+      document.getElementById('graph-warning').hidden = !manual.checked;
       var identity = latest && latest.identity;
       document.getElementById('identity-manual').disabled = !identity || !identity.available || typeof identity.value !== 'number' || changing || busy || mustRefresh;
       document.getElementById('identity-auto').disabled = !identity || !identity.available || changing || busy || mustRefresh;
@@ -378,18 +389,25 @@ function createFlowCalibrationUI(host, read, state, models, report) {
           : 'Keep ' + multiplier(next.value) + ' in ' + (next.mode === 'manual' ? 'Manual' : 'Automatic') : 'Keep current value');
       text('verification', m.verificationFailure && Array.isArray(m.verificationFailure.reasons) ? m.verificationFailure.reasons.join(', ') : '—');
       text('profile-title', m.profile ? 'Profile: ' + m.profile.title : 'No profile available yet');
-      if (dirty && edit && (detectedKey(m) === null || edit.machine !== detectedKey(m) ||
-          (m.profile && (edit.profileKey !== m.profile.key || edit.context !== m.context)))) {
+      if (dirty && edit && (!m.profile || edit.profileKey !== m.profile.key || edit.context !== m.context ||
+          detectedKey(m) === null || edit.machine !== detectedKey(m) ||
+          (edit.graphValue !== undefined && edit.graphValue !== m.value))) {
         mustRefresh = true; text('action-message', 'This page is out of date. Tap Check again before saving.');
       }
-      if (!dirty) document.getElementById('manual-value').value = typeof (m.profile && m.profile.manualValue) === 'number' ? m.profile.manualValue.toFixed(3)
-        : typeof (m.profile && m.profile.rememberedManual) === 'number' ? m.profile.rememberedManual.toFixed(3)
-        : typeof m.value === 'number' ? m.value.toFixed(3) : '';
+      if (!dirty) {
+        manual.checked = !!(m.profile && m.profile.mode === 'manual');
+        automatic.checked = !manual.checked;
+        input.value = typeof (m.profile && m.profile.manualValue) === 'number' ? m.profile.manualValue.toFixed(3)
+          : typeof (m.profile && m.profile.rememberedManual) === 'number' ? m.profile.rememberedManual.toFixed(3)
+          : typeof m.value === 'number' ? m.value.toFixed(3) : '';
+      }
       text('control-help', m.controlsHelp || 'Auto starts from the value your machine shows now, then uses new shots.');
       text('target-machine', m.targetText || 'No current DE1 detected');
       buttons();
       text('value', multiplier(m.value));
       text('read-time', m.error ? 'Cannot read the machine' : m.readAt ? 'Checked at ' + new Date(m.readAt).toLocaleTimeString() : 'No value read yet');
+      document.getElementById('mode').hidden = !m.modeNotice;
+      document.getElementById('control-help').hidden = m.canSetMode && !m.compatibility;
       text('mode', m.mode); text('target', multiplier(m.lastTarget)); text('applied', multiplier(m.lastApplied));
       text('coverage', typeof m.coverage === 'number' ? m.coverage.toFixed(1) + ' seconds' : '—');
       text('shot', m.shotId ? String(m.shotId).slice(0, 8) : '—');
@@ -422,11 +440,18 @@ function createFlowCalibrationUI(host, read, state, models, report) {
             : 'No current DE1 detected');
           text('value', '—'); text('read-time', 'Cannot read the machine'); text('message', 'Check the machine connection, then tap Check again.'); text('action-message', 'Tap Check again before changing a value.'); size();
         }
-      } finally { clearTimeout(timeout); busy = false; controller = null; if (!stopped) buttons(); }
+      } finally {
+        clearTimeout(timeout); busy = false; controller = null;
+        if (refreshAfterEdit) {
+          refreshAfterEdit = false;
+          await refresh();
+        }
+        if (!stopped) buttons();
+      }
     }
     async function checkAgain() {
       if (stopped || changing || busy) return;
-      dirty = false; edit = null; recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
+      clearDraft(); recoveryConsent = null; document.getElementById('recovery-confirm').checked = false;
       mustRefresh = false; text('action-message', '');
       if (latest && latest.canRetryRead) {
         var bound = { action: 'retry_read', context: latest.context, profileKey: latest.profile ? latest.profile.key : null };
@@ -461,7 +486,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         var result = await response.json();
         if (!response.ok || result.saved !== true || result.resolved !== true || result.calibrationCommandSent !== false) throw new Error('identity_not_confirmed');
         if (!stopped) {
-          changing = false;
+          clearDraft(); changing = false;
           text('action-message', result.mode === 'manual'
             ? 'Kept ' + multiplier(result.value) + ' in Manual for ' + result.profile + '. No calibration change was sent.'
             : 'Automatic selected for ' + result.profile + '. No calibration change was sent.');
@@ -472,9 +497,10 @@ function createFlowCalibrationUI(host, read, state, models, report) {
       } finally { clearTimeout(timeout); changing = false; if (!stopped) { buttons(); size(); } }
     }
     async function changeMode(mode) {
-      if (stopped || changing || busy || mustRefresh || !latest || !latest.canSetMode) return;
-      var value, raw = document.getElementById('manual-value').value.trim();
+      if (stopped || editor || changing || busy || mustRefresh || !latest || !latest.canSetMode) return;
+      var value;
       if (mode === 'manual') {
+        var raw = input.value.trim();
         value = Number(raw.replace(',', '.'));
         if (!/^(?:\d+(?:[.,]\d{1,3})?|[.,]\d{1,3})$/.test(raw) || !isFinite(value) || value < 0.35 || value > 2) {
           text('action-message', 'Enter a value from 0.350 to 2.000, with no more than three decimal places.'); size(); return;
@@ -492,7 +518,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         var result = await response.json();
         if (!response.ok || result.saved !== true || typeof result.profile !== 'string') throw new Error('change_not_confirmed');
         if (!stopped) {
-          dirty = false; edit = null; changing = false;
+          clearDraft(); changing = false;
           document.getElementById('manual-value').blur(); document.getElementById('card').scrollTop = 0;
           text('action-message', result.waiting ? 'Saved for ' + result.profile + '. Not applied to the machine yet.'
             : mode === 'manual' ? 'Manual ×' + value.toFixed(3) + ' saved for ' + result.profile + '.'
@@ -518,7 +544,7 @@ function createFlowCalibrationUI(host, read, state, models, report) {
         var result = await response.json();
         if (!response.ok || result.saved !== true || result.calibrationCommandSent !== false) throw new Error('recovery_not_confirmed');
         if (!stopped) {
-          dirty = false; edit = null; recoveryConsent = null; changing = false;
+          clearDraft(); recoveryConsent = null; changing = false;
           document.getElementById('recovery-confirm').checked = false;
           text('action-message', 'Kept ' + multiplier(result.value) + ' in ' + (result.mode === 'manual' ? 'Manual' : 'Automatic') +
             ' for ' + result.profile + '. No new calibration change was sent.');
@@ -531,12 +557,61 @@ function createFlowCalibrationUI(host, read, state, models, report) {
     }
     function cleanup() { if (stopped) return; stopped = true; clearInterval(interval); if (controller) controller.abort(); window.removeEventListener('resize', size); document.removeEventListener('visibilitychange', visible); document.getElementById('fit-details').removeEventListener('toggle', size); }
     function visible() { if (!document.hidden) refresh(); }
-    document.getElementById('manual-value').addEventListener('input', function () {
+    function clearDraft() {
+      dirty = false;
+      edit = null;
+      text('graph-warning', '');
+    }
+    function markDraft() {
       if (!dirty && latest && latest.profile) edit = { profileKey: latest.profile.key, context: latest.context, machine: detectedKey(latest) };
       dirty = true;
+      if (!mustRefresh) text('action-message', '');
+      buttons();
+      size();
+    }
+    automatic.addEventListener('change', markDraft);
+    manual.addEventListener('change', markDraft);
+    input.addEventListener('input', function () {
+      text('graph-warning', '');
+      markDraft();
+      if (edit) delete edit.graphValue;
     });
-    document.getElementById('override-form').addEventListener('submit', function (event) { event.preventDefault(); return changeMode('manual'); });
-    document.getElementById('use-auto').addEventListener('click', function () { return changeMode('auto'); });
+    document.getElementById('override-form').addEventListener('submit', function (event) {
+      event.preventDefault();
+      return changeMode(manual.checked ? 'manual' : 'auto');
+    });
+    fromShot.addEventListener('click', function () {
+      if (stopped || editor || fromShot.disabled || !manual.checked) return;
+      var reviewed = latest;
+      markDraft();
+      editor = document.createElement('div');
+      if (!dark) editor.className = 'light';
+      var root = editor.attachShadow({ mode: 'open' });
+      root.append(document.getElementById('graph-template').content.cloneNode(true));
+      card.hidden = true;
+      document.body.append(editor);
+      size();
+      openEditor(root, reviewed, async function (result) {
+        editor.remove();
+        editor = null;
+        card.hidden = false;
+        if (stopped) return;
+        if (result && !mustRefresh && latest && latest.canSetMode && reviewed.value === latest.value) {
+          edit.graphValue = reviewed.value;
+          input.value = result.value.toFixed(3);
+          text('graph-warning', result.warning);
+        } else if (result) {
+          mustRefresh = true;
+          text('action-message', 'Calibration changed or is unavailable. Tap Check again and review the shot.');
+        }
+        buttons();
+        size();
+        // A cached poll may still be in flight. Always read the current target before Apply.
+        if (busy) refreshAfterEdit = true;
+        else await refresh();
+        if (!stopped && !editor) fromShot.focus();
+      });
+    });
     document.getElementById('recovery-confirm').addEventListener('change', function () {
       var r = latest && latest.recovery;
       recoveryConsent = document.getElementById('recovery-confirm').checked && r && r.available ? { context: r.context, profileKey: r.profileKey, value: r.value, action: r.action } : null;

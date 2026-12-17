@@ -59,7 +59,7 @@ export function recordedControls($, changed) {
     input.value = shot.base.toFixed(3);
     validate();
     dialog.showModal();
-    input.select();
+    input.focus(); input.select();
   };
   input.oninput = validate;
   $('decreaseOriginal').onclick = () => step(-0.001);

@@ -78,6 +78,12 @@ function runtime(saved) {
   return h;
 }
 
+function selectMode(elements, mode) {
+  elements['use-manual'].checked = mode === 'manual';
+  elements['use-auto'].checked = mode === 'auto';
+  elements['use-' + mode].listeners.change();
+}
+
 function open(h) {
   const html = h.plugin.__httpRequestHandler({ endpoint: 'ui', method: 'GET', query: {}, headers: {} }).body;
   const elements = {};
@@ -116,7 +122,8 @@ test('the generated page starts Automatic from the live value without a calibrat
   assert.equal(e['use-auto'].disabled, false, 'an explicit Automatic restart stays available');
   assert.equal(e['manual-value'].value, '1.000');
   const context = h.status().context;
-  await e['use-auto'].listeners.click();
+  selectMode(e, 'auto');
+  await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.deepEqual(page.commands, [{ mode: 'auto', profileKey: key, context }], 'no unsaved form text is sent');
   assert.equal(h.posts.length, 0, 'an explicit Auto start must not send a calibration command');
   assert.equal(h.status().profile.mode, 'auto');
@@ -124,7 +131,7 @@ test('the generated page starts Automatic from the live value without a calibrat
   assert.match(e['action-message'].textContent, /Automatic selected for Filter3\. It starts from ×1\.000; no change was sent\./);
 
   // An explicit Manual choice still applies through the guarded dispatch path.
-  e['manual-value'].value = '2'; e['manual-value'].listeners.input();
+  selectMode(e, 'manual'); e['manual-value'].value = '2'; e['manual-value'].listeners.input();
   const beforeManual = h.status().context;
   await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.deepEqual(page.commands[1], { mode: 'manual', value: 2, profileKey: key, context: beforeManual });
@@ -137,9 +144,10 @@ test('the generated page starts Automatic from the live value without a calibrat
   await e.refresh.listeners.click();
   assert.equal(e.value.textContent, '×1.000');
   // An unsaved draft in the Manual form is not a saved Manual choice: it is never sent, saved or remembered.
-  e['manual-value'].value = '1.500'; e['manual-value'].listeners.input();
+  selectMode(e, 'manual'); e['manual-value'].value = '1.500'; e['manual-value'].listeners.input();
   const draftContext = h.status().context;
-  await e['use-auto'].listeners.click();
+  selectMode(e, 'auto');
+  await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.deepEqual(page.commands[2], { mode: 'auto', profileKey: key, context: draftContext }, 'a typed draft is not sent with Automatic');
   assert.equal(h.posts.length, 1, 'Automatic still sends nothing');
   assert.equal(h.status().profile.mode, 'auto'); assert.equal(h.status().profile.manualValue, null);
@@ -151,6 +159,7 @@ test('the generated page starts Automatic from the live value without a calibrat
   assert.match(e['action-message'].textContent, /It starts from ×1\.000; no change was sent\./);
 
   // Selecting Manual with that offered value reapplies it; typing alone never did.
+  selectMode(e, 'manual');
   await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.deepEqual(h.posts.map(p => p.flowMultiplier), [2, 2]);
   assert.equal(h.current, 2); assert.equal(h.status().profile.mode, 'manual');
@@ -219,7 +228,7 @@ test('the page never reports an Automatic start that changed while it was being 
   const page = open(h); await new Promise(resolve => setImmediate(resolve));
   const posts = h.posts.length;
   h.ackHook = () => { h.current = 1.5; }; // the machine moves on inside the acknowledgement window
-  await page.elements['use-auto'].listeners.click();
+  await page.elements['override-form'].listeners.submit({ preventDefault() {} });
   assert.equal(h.current, 1.5);
   assert.equal(h.posts.length, posts, 'a failed start sends no calibration command');
   assert.doesNotMatch(page.elements['action-message'].textContent, /Automatic selected|starts from/);

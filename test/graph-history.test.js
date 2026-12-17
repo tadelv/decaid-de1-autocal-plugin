@@ -1,0 +1,43 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+test('only the serving skin on the same host can embed history across origins', async () => {
+  const { isLiveSkin } = await import('../src/graph/api.mjs');
+  const current = 'http://tablet:8080/api/v1/plugins/auto-flow-cal.reaplugin/ui';
+  const skin = 'http://tablet:3000/dashboard';
+  const status = { serving: true, port: 3000 };
+  assert.equal(isLiveSkin(current, skin, status), true);
+  assert.equal(isLiveSkin(current, 'http://other:3000/', status), false);
+  assert.equal(isLiveSkin(current, skin, { serving: false, port: 3000 }), false);
+  assert.equal(isLiveSkin(current, skin, { serving: true, port: 5000 }), false);
+  assert.equal(isLiveSkin(current, '', status), false);
+});
+
+test('history reads only the requested page and shot, including non-ASCII profile names', async t => {
+  const { historyClient } = await import('../src/graph/api.mjs');
+  const api = historyClient(new AbortController().signal);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    assert.equal(init.method || 'GET', 'GET');
+    calls.push(path);
+    return { ok: true, json: async () => ({ items: [], total: 0, id: 'other' }) };
+  });
+  await api.list(30, 'Café & tea');
+  await assert.rejects(api.shot('a/b'), /requested shot/);
+  await assert.rejects(api.shot('..'), /Invalid shot/);
+  assert.deepEqual(calls, [
+    '/api/v1/shots?limit=30&offset=30&order=desc&profileTitle=Caf%C3%A9+%26+tea',
+    '/api/v1/shots/a%2Fb'
+  ]);
+});
+
+test('historical profile and machine discrepancies are shown even when names match', async () => {
+  const { identityWarning } = await import('../src/graph/calibration.mjs');
+  const view = { target: { model: 'DE1Plus', serial: '123' }, profileHash: 'profile:0123456789abcdef0123' };
+  const machine = { provenanceStatus: 'captured', model: 'DE1Plus', serialNumber: '123' };
+  assert.equal(identityWarning({ machine, hash: view.profileHash }, view), '');
+  assert.match(identityWarning({}, view), /unverified/);
+  const warning = identityWarning({ machine: { ...machine, serialNumber: '456' }, hash: 'profile:00000000000000000000' }, view);
+  assert.match(warning, /different machine/);
+  assert.match(warning, /different profile version/);
+});

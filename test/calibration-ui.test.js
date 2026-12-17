@@ -1,10 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
 const { buildPlugin } = require('../tools/build-plugin');
+
+const bundle = buildPlugin();
 
 function harness() {
   const calls = [], pushes = [], reports = [];
@@ -16,7 +17,7 @@ function harness() {
     ] };
   const h = { current: .881, info: { model: 'DE1Pro', serialNumber: 'target' }, device: { state: 'connected', available: true }, devices: null,
     state, calls, pushes, reports, machineState: 'idle', fail: false, hook: null, onReport: null };
-  const factory = vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/ui.js'), 'utf8') + '\ncreateFlowCalibrationUI');
+  const factory = vm.runInNewContext(bundle.plugin + '\ncreateFlowCalibrationUI');
   h.ui = factory({ emit(name, data) { pushes.push({ name, data: JSON.parse(JSON.stringify(data)) }); } }, async route => {
     calls.push(route); if (h.hook) await h.hook(route);
     if (h.fail) throw new Error('offline');
@@ -149,7 +150,9 @@ test('overlay is themed, escaped, responsive and offers explicit mode controls, 
   assert.ok(!response.body.includes('</script><img'));
   assert.ok(!response.body.includes('javascript:evil()'));
   assert.match(response.body, /streamline:ready/); assert.match(response.body, /streamline:size/); assert.match(response.body, /streamline:close/);
-  assert.match(response.body, /Use manual/); assert.match(response.body, /max-width/);
+  assert.match(response.body, /type="radio" name="mode" id="use-manual"/);
+  assert.match(response.body, /From shot/);
+  assert.match(response.body, /id="apply-mode">Apply/); assert.match(response.body, /max-width/);
   const panel = response.body.match(/<section id="recovery-panel"[\s\S]*?<\/section>/)[0];
   assert.match(panel, /type="checkbox"/);
   assert.ok(!/type="text"/.test(panel), 'recovery has no free-form target entry');
@@ -157,8 +160,19 @@ test('overlay is themed, escaped, responsive and offers explicit mode controls, 
   assert.match(response.body, /0\.350–2\.000/);
 });
 
-function browser(h = harness()) {
-  const html = h.page().body;
+function selectMode(elements, mode) {
+  elements['use-manual'].checked = mode === 'manual';
+  elements['use-auto'].checked = mode === 'auto';
+  elements['use-' + mode].listeners.change();
+}
+
+function browser(h = harness(), editor) {
+  let html = h.page().body;
+  // Graph tests inject just the editor boundary. Keep the actual page client and mode requests.
+  if (editor) {
+    const { buildEditor } = require('../tools/build-editor');
+    html = html.replace(buildEditor().script, 'testEditor');
+  }
   const elements = {};
   for (const match of html.matchAll(/id="([^"]+)"/g)) {
     elements[match[1]] = { textContent: '', listeners: {}, blur() {}, addEventListener(type, fn) { this.listeners[type] = fn; }, removeEventListener(type) { delete this.listeners[type]; },
@@ -175,10 +189,16 @@ function browser(h = harness()) {
       profile: { key: 'filter3', hash: 'profile:0123456789abcdef0123', title: 'Filter 3', mode: 'auto', manualValue: null, rememberedManual: null }, context: 'epoch-1', canSetMode: true } };
   const document = { hidden: false, getElementById: id => elements[id],
     addEventListener(type, fn) { documentEvents[type] = fn; }, removeEventListener(type) { delete documentEvents[type]; } };
+  if (editor) {
+    document.body = { append() {} };
+    document.createElement = () => ({ attachShadow: () => ({ append() {} }), remove() {} });
+    elements['graph-template'].content = { cloneNode() {} };
+    elements['from-shot'].focus = () => {};
+  }
   const window = { parent: { postMessage: m => messages.push(m) }, location: { href: 'http://tablet:8080/api/v1/plugins/test/ui?embed=1' },
     addEventListener(type, fn) { events[type] = fn; }, removeEventListener(type) { delete events[type]; }, history: { back() {} } };
   vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
-    document, window, URL, AbortController,
+    document, window, URL, AbortController, testEditor: editor,
     setTimeout: () => 1, clearTimeout() {}, setInterval(fn) { timers.push(fn); return 2; }, clearInterval() { b.cleared = true; },
     fetch: async (url, init) => {
       b.reads++;
@@ -240,9 +260,9 @@ test('browser card signals ready/size, renders fresh values safely, clears faile
   b.offline = true; await elements.refresh.listeners.click();
   assert.equal(elements.value.textContent, '—'); assert.equal(elements['read-time'].textContent, 'Cannot read the machine');
   b.offline = false; await timers[0]();
-  assert.equal(elements.value.textContent, '×0.750'); assert.equal(elements['set-manual'].disabled, true);
+  assert.equal(elements.value.textContent, '×0.750'); assert.equal(elements['apply-mode'].disabled, true);
   assert.match(elements['action-message'].textContent, /Check again/);
-  await elements.refresh.listeners.click(); assert.equal(elements['set-manual'].disabled, false);
+  await elements.refresh.listeners.click(); assert.equal(elements['apply-mode'].disabled, false);
   elements.close.listeners.click(); assert.equal(b.cleared, true); assert.equal(messages.at(-1).type, 'streamline:close');
   assert.equal(events.resize, undefined); assert.equal(documentEvents.visibilitychange, undefined);
   const previous = b.reads; await timers[0](); assert.equal(b.reads, previous);
@@ -276,35 +296,95 @@ test('browser submits explicit manual/Auto commands, validates decimals and keep
   const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
   assert.equal(e['use-auto'].disabled, false, 'an explicit Automatic restart stays available');
   for (const bad of ['2.001', '.349', '1.0001', 'invalid']) {
-    e['manual-value'].value = bad; e['manual-value'].listeners.input();
+    selectMode(e, 'manual'); e['manual-value'].value = bad; e['manual-value'].listeners.input();
     await e['override-form'].listeners.submit({ preventDefault() {} });
   }
   assert.equal(b.commands.length, 0); assert.match(e['action-message'].textContent, /three decimal/);
-  e['manual-value'].value = '2,000'; e['manual-value'].listeners.input();
+  selectMode(e, 'manual'); e['manual-value'].value = '2,000'; e['manual-value'].listeners.input();
   await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.deepEqual(b.commands[0], { mode: 'manual', value: 2, profileKey: 'filter3', context: 'epoch-1' });
   assert.equal(e.value.textContent, '×2.000'); assert.equal(e['use-auto'].disabled, false);
-  await e['use-auto'].listeners.click();
+  selectMode(e, 'auto');
+  await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.deepEqual(b.commands[1], { mode: 'auto', profileKey: 'filter3', context: 'epoch-2' });
   assert.equal(e.value.textContent, '×0.750');
   assert.equal(e['action-message'].textContent, 'Automatic selected for Filter 3. It starts from ×0.750; no change was sent.');
 
-  e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+  selectMode(e, 'manual'); e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
   b.model.profile = { key: 'other', title: 'Other profile', mode: 'auto', manualValue: null }; b.model.context = 'new-context';
   await b.timers[0]();
-  assert.match(e['action-message'].textContent, /out of date/); assert.equal(e['set-manual'].disabled, true);
+  assert.match(e['action-message'].textContent, /out of date/); assert.equal(e['apply-mode'].disabled, true);
   await e['override-form'].listeners.submit({ preventDefault() {} }); assert.equal(b.commands.length, 2);
-  await e.refresh.listeners.click(); assert.equal(e['set-manual'].disabled, false);
+  await e.refresh.listeners.click(); assert.equal(e['apply-mode'].disabled, false);
   assert.equal(e['manual-value'].value, '0.750');
+});
+
+test('the editor only changes the Manual draft, and Back preserves unsaved input', async () => {
+  let finish;
+  const b = browser(harness(), (_, view, done) => {
+    assert.equal(view.value, .75);
+    finish = done;
+  });
+  const e = b.elements;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(e['use-auto'].checked, true);
+  assert.equal(e['manual-value'].disabled, true);
+  assert.equal(e['from-shot'].disabled, true);
+  selectMode(e, 'manual');
+  assert.equal(e['from-shot'].disabled, false);
+  assert.equal(e['manual-value'].disabled, false);
+  e['manual-value'].value = '0,802';
+  e['manual-value'].listeners.input();
+  e['from-shot'].listeners.click();
+  assert.equal(e.card.hidden, true);
+  assert.equal(b.messages.at(-1).width, 1100);
+  await e['override-form'].listeners.submit({ preventDefault() {} });
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(e.card.hidden, false);
+  assert.equal(e['manual-value'].value, '0,802');
+  assert.equal(e['use-manual'].checked, true);
+  e['from-shot'].listeners.click();
+  finish({ value: .8, warning: 'The original machine is unverified.' });
+  await new Promise(resolve => setImmediate(resolve));
+  await b.timers[0]();
+  assert.equal(e['manual-value'].value, '0.800');
+  assert.equal(e.value.textContent, '×0.750');
+  assert.match(e['graph-warning'].textContent, /unverified/);
+  assert.deepEqual(b.commands, []);
+  await e['override-form'].listeners.submit({ preventDefault() {} });
+  assert.deepEqual(b.commands, [{ mode: 'manual', value: .8, profileKey: 'filter3', context: 'epoch-1' }]);
+  assert.equal(e['graph-warning'].textContent, '');
+});
+
+test('a change during graphical editing blocks Apply until the operator checks again', async () => {
+  for (const change of [{ value: .78 }, { context: 'other' }, { target: { model: 'DE1Pro', serial: 'new' } }]) {
+    let finish;
+    const b = browser(harness(), (_, view, done) => { finish = done; });
+    const e = b.elements;
+    await new Promise(resolve => setImmediate(resolve));
+    selectMode(e, 'manual');
+    e['from-shot'].listeners.click();
+    Object.assign(b.model, change);
+    finish({ value: .8, warning: '' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(e['apply-mode'].disabled, true);
+    assert.match(e['action-message'].textContent, /Check again/);
+    await e['override-form'].listeners.submit({ preventDefault() {} });
+    assert.deepEqual(b.commands, []);
+    await e.refresh.listeners.click();
+    assert.equal(e['use-auto'].checked, true);
+    assert.equal(e['apply-mode'].disabled, false);
+  }
 });
 
 test('failed browser mode request is never automatically retried and requires an explicit refresh', async () => {
   const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
-  b.failCommand = true; e['manual-value'].value = '2'; e['manual-value'].listeners.input();
+  b.failCommand = true; selectMode(e, 'manual'); e['manual-value'].value = '2'; e['manual-value'].listeners.input();
   await e['override-form'].listeners.submit({ preventDefault() {} });
-  assert.equal(b.commands.length, 1); assert.equal(e['set-manual'].disabled, true);
-  await b.timers[0](); assert.equal(b.commands.length, 1); assert.equal(e['set-manual'].disabled, true);
-  await e.refresh.listeners.click(); assert.equal(e['set-manual'].disabled, false);
+  assert.equal(b.commands.length, 1); assert.equal(e['apply-mode'].disabled, true);
+  await b.timers[0](); assert.equal(b.commands.length, 1); assert.equal(e['apply-mode'].disabled, true);
+  await e.refresh.listeners.click(); assert.equal(e['apply-mode'].disabled, false);
 });
 
 test('pause messages explain the action without showing internal codes as the main status', async () => {
@@ -350,19 +430,19 @@ test('shot diagnostics get plain-language explanations while raw identifiers rem
   const html = h.page().body, settings = buildPlugin().manifest.settings;
   assert.equal(settings.Enabled.label, 'Enable flow calibration');
   assert.equal(settings.ExpectedSerial, undefined, 'the typed serial setting is removed');
-  for (const text of ['Flow multiplier on your machine', 'Manual value', 'Use manual', 'Check again', 'More details', 'Support code']) assert.ok(html.includes(text));
+  for (const text of ['Flow multiplier on your machine', 'Manual value', 'From shot', '>Apply<', 'Check again', 'More details', 'Support code']) assert.ok(html.includes(text));
   for (const jargon of ['Machine estimation multiplier', 'supervised writes', 'queued-write protection', 'Fit &amp; trial details']) assert.ok(!html.includes(jargon));
 });
 
 test('browser command failures tell the user what to do without exposing backend error text', async () => {
   for (const status of [409, 503]) {
     const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
-    b.commandStatus = status; e['manual-value'].value = '2'; e['manual-value'].listeners.input();
+    b.commandStatus = status; selectMode(e, 'manual'); e['manual-value'].value = '2'; e['manual-value'].listeners.input();
     await e['override-form'].listeners.submit({ preventDefault() {} });
     assert.match(e['action-message'].textContent, status === 409 ? /out of date or the machine is busy/ : /could not be confirmed/);
     assert.match(e['action-message'].textContent, /Check again/);
     assert.ok(!e['action-message'].textContent.includes('raw_backend_error_identifier'));
-    assert.equal(e['set-manual'].disabled, true); assert.equal(b.commands.length, 1);
+    assert.equal(e['apply-mode'].disabled, true); assert.equal(b.commands.length, 1);
   }
 });
 
@@ -533,12 +613,12 @@ test('an observed switch invalidates the cached reading until the controller fol
 test('a draft is discarded when the card observes a different DE1', async () => {
   const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
   assert.match(e['target-machine'].textContent, /Detected DE1: DE1Pro · target/);
-  e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+  selectMode(e, 'manual'); e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
   b.model.target = { model: 'DE1Pro', serial: 'other' };
   b.model.targetText = 'Detected DE1: DE1Pro · other'; b.model.context = 'switched';
   await b.timers[0]();
   assert.match(e['action-message'].textContent, /out of date/);
-  assert.equal(e['set-manual'].disabled, true);
+  assert.equal(e['apply-mode'].disabled, true);
   assert.match(e['target-machine'].textContent, /Detected DE1: DE1Pro · other/);
   await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.equal(b.commands.length, 0);
@@ -603,13 +683,13 @@ test('a panel report that matches the bound controller target is still only a re
 
 test('an A → B → A machine change still invalidates a draft bound to the original context', async () => {
   const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
-  e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+  selectMode(e, 'manual'); e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
   b.model.target = { model: 'DE1Pro', serial: 'other' }; b.model.targetText = 'Detected DE1: DE1Pro · other'; b.model.context = 'ctx-b';
   await b.timers[0]();
   b.model.target = { model: 'DE1Pro', serial: 'target' }; b.model.targetText = 'Detected DE1: DE1Pro · target'; b.model.context = 'ctx-a2';
   await b.timers[0]();
   assert.match(e['action-message'].textContent, /out of date/);
-  assert.equal(e['set-manual'].disabled, true, 'the original machine is back, but the draft belongs to a dead context');
+  assert.equal(e['apply-mode'].disabled, true, 'the original machine is back, but the draft belongs to a dead context');
   await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.equal(b.commands.length, 0);
   await e.refresh.listeners.click();
@@ -629,24 +709,24 @@ test('a panel-observed A → B → A switch with an unchanged context never revi
   for (const [label, seen] of switches) {
     const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
     const home = { target: b.model.target, targetText: b.model.targetText };
-    e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+    selectMode(e, 'manual'); e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
     assert.equal(b.model.context, 'epoch-1', label + ': setup uses the bound controller context');
     // The controller declined this observation during its cooldown: context, profile and mode stay A's.
     Object.assign(b.model, seen, { value: null, error: 'machine_changed', canSetMode: false });
     await b.timers[0]();
-    assert.equal(e['set-manual'].disabled, true, label + ': controls wait while the panel reads another machine');
+    assert.equal(e['apply-mode'].disabled, true, label + ': controls wait while the panel reads another machine');
     Object.assign(b.model, home, { value: .75, error: null, canSetMode: true });
     await b.timers[0]();
     assert.equal(b.model.context, 'epoch-1', label + ': the controller never followed the switch');
     await e['override-form'].listeners.submit({ preventDefault() {} });
-    e['use-auto'].listeners.click(); await settle();
+    selectMode(e, 'auto'); await e['override-form'].listeners.submit({ preventDefault() {} }); await settle();
     assert.deepEqual(b.commands, [], label + ': no save is sent from the stale draft');
-    assert.equal(e['set-manual'].disabled, true, label + ': the draft stays blocked after returning to A');
+    assert.equal(e['apply-mode'].disabled, true, label + ': the draft stays blocked after returning to A');
     assert.equal(e['use-auto'].disabled, true, label + ': Auto stays blocked after returning to A');
     assert.match(e['action-message'].textContent, /out of date/, label + ': the page says it is out of date');
     await e.refresh.listeners.click();
     assert.equal(e['manual-value'].value, '0.750', label + ': Check again discards the draft');
-    assert.equal(e['set-manual'].disabled, false, label + ': Check again restores the controls');
+    assert.equal(e['apply-mode'].disabled, false, label + ': Check again restores the controls');
   }
 });
 
@@ -700,17 +780,17 @@ test('a failed browser refresh clears the current target claim and keeps a draft
   const b = browser(), e = b.elements; await new Promise(resolve => setImmediate(resolve));
   assert.match(e['target-machine'].textContent, /Detected DE1: DE1Pro · target/);
   b.model.lastDetected = { model: 'DE1Pro', serial: 'target' };
-  e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
+  selectMode(e, 'manual'); e['manual-value'].value = '1.900'; e['manual-value'].listeners.input();
   b.offline = true; await e.refresh.listeners.click();
   assert.equal(e.value.textContent, '—');
   assert.match(e['target-machine'].textContent, /Last detected DE1: DE1Pro · target is not verified now/);
   assert.ok(!/Detected DE1:/.test(e['target-machine'].textContent), 'the last machine is never presented as detected');
-  for (const id of ['manual-value', 'set-manual', 'use-auto']) assert.equal(e[id].disabled, true, id + ' needs Check again');
+  for (const id of ['manual-value', 'apply-mode', 'use-auto']) assert.equal(e[id].disabled, true, id + ' needs Check again');
   await e['override-form'].listeners.submit({ preventDefault() {} });
   assert.equal(b.commands.length, 0, 'a draft from the invalidated model is never saved');
   b.offline = false; await e.refresh.listeners.click();
   assert.match(e['target-machine'].textContent, /Detected DE1: DE1Pro · target/);
-  assert.equal(e['set-manual'].disabled, false);
+  assert.equal(e['apply-mode'].disabled, false);
   // A page that never had a current machine has nothing to label as last seen.
   const unknown = browser(); unknown.model.target = null; unknown.model.targetText = 'No current DE1 detected';
   await new Promise(resolve => setImmediate(resolve));

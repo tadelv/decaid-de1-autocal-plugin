@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { readShot } from './calibration.mjs';
 
-// The editor only reads Decaid history. AutoCal owns the draft and all writes.
+// Only the active Streamline skin may frame history across ports.
+export function isLiveSkin(current, referrer, status) {
+  const port = status?.port;
+  if (status?.serving !== true || !Number.isInteger(port) || port < 1 || port > 65535) return false;
+  try {
+    const skin = new URL(current);
+    skin.port = String(port);
+    const parent = new URL(referrer);
+    return !parent.username && !parent.password && parent.origin === skin.origin;
+  } catch { return false; }
+}
+
+// The editor only reads Decaid. AutoCal owns the draft and all writes.
 export function historyClient(signal) {
   async function get(path) {
     const controller = new AbortController();
@@ -9,7 +21,7 @@ export function historyClient(signal) {
     const timeout = setTimeout(abort, 15000);
     signal.addEventListener('abort', abort, { once: true });
     try {
-      const response = await fetch('/api/v1/shots' + path, {
+      const response = await fetch('/api/v1' + path, {
         signal: controller.signal, cache: 'no-store', redirect: 'error'
       });
       if (!response.ok) throw Error('Could not read shot history.');
@@ -20,16 +32,24 @@ export function historyClient(signal) {
     }
   }
   return {
+    async allowed() {
+      if (window.parent === window) return true;
+      try {
+        if (window.parent.location.origin === location.origin) return true;
+      } catch { /* Cross-origin frame. Check the serving skin port below. */ }
+      const status = await get('/webui/server/status').catch(() => null);
+      return isLiveSkin(location.href, document.referrer, status);
+    },
     async list(offset, profileTitle) {
       const query = new URLSearchParams({ limit: 30, offset, order: 'desc' });
       if (profileTitle) query.set('profileTitle', profileTitle);
-      const page = await get('?' + query);
+      const page = await get('/shots?' + query);
       if (!Array.isArray(page.items)) throw Error('Invalid history');
       return page;
     },
     async shot(id) {
       if (!id || id === '.' || id === '..') throw Error('Invalid shot ID.');
-      return readShot(await get('/' + encodeURIComponent(id)), id);
+      return readShot(await get('/shots/' + encodeURIComponent(id)), id);
     }
   };
 }

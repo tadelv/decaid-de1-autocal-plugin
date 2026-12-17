@@ -111,7 +111,7 @@ export function startEditor(root, view, done) {
 
   function warning() {
     if (!shot) return '';
-    const original = shot.baseSource === 'default' ? 'Original unknown. Using ×1.000. Tap Recorded to edit.' :
+    const original = shot.baseSource === 'default' ? 'Original unknown. Using ×1.000 for the recorded shot.' :
       shot.baseSource === 'manual' ? 'Original entered manually: ' + format(shot.base) + '.' : '';
     return [original, identityWarning(shot, view)].filter(Boolean).join(' ');
   }
@@ -137,8 +137,9 @@ export function startEditor(root, view, done) {
     $('plus').disabled = slider.disabled || v >= 2;
     $('use').disabled = !shot || !validMultiplier(v);
     $('use').textContent = shot ? 'Use ' + format(v) : 'Use value';
-    $('status').className = warning() || message ? 'warn' : '';
-    $('status').textContent = message || warning() || 'Returns the value to Manual without applying it.';
+    const notice = [message, warning()].filter(Boolean).join(' ');
+    $('status').className = notice ? 'warn' : '';
+    $('status').textContent = notice || 'Returns the value to Manual without applying it.';
     plot(shot, v);
   }
 
@@ -209,7 +210,22 @@ export function startEditor(root, view, done) {
     empty('Loading shots…', 'Loading history…');
     historyPage(true);
   };
-  $('retry').onclick = () => historyPage(offset === 0);
+  async function load() {
+    $('filter').disabled = true;
+    $('retry').hidden = true;
+    empty(filterName, 'Loading history…');
+    const allowed = await api.allowed();
+    if (controller.signal.aborted) return;
+    if (!allowed) {
+      empty('Cannot verify Streamline', 'Open the editor from the active skin or retry from Shot history.');
+      $('retry').hidden = false;
+      return;
+    }
+    $('filter').disabled = false;
+    $('retry').onclick = () => historyPage(offset === 0);
+    historyPage(true);
+  }
+  $('retry').onclick = load;
   $('more').onclick = () => historyPage();
   slider.oninput = () => adjust(slider.value);
   $('minus').onclick = () => adjust(+slider.value - 1);
@@ -230,7 +246,6 @@ export function startEditor(root, view, done) {
     if (event.key === 'Escape' && !$('originalDialog').open) finish();
   });
   showFilter();
-  empty(filterName, 'Loading history…');
-  historyPage(true);
+  load();
   $('back').focus();
 }

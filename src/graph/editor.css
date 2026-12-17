@@ -31,7 +31,7 @@ header,.summary,.controlHead,footer,.adjust,.legend,.legend span {display:flex;a
 header {flex:none;display:grid;grid-template-columns:1fr auto 1fr;gap:12px;padding:4px 22px;border-bottom:1px solid var(--edge);background:var(--panel)}
 h1,h2 {font-size:24px;line-height:1.2;letter-spacing:-.025em;font-weight:700}
 #back {justify-self:start;color:var(--range);font-size:17px;border:none;padding:0;white-space:nowrap}
-#machine {text-align:right;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#machine {padding-right:42px;text-align:right;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workspace {display:grid;grid-template-columns:clamp(224px,24.5vw,335px) minmax(0,1fr);flex:1;min-height:0}
 aside {background:var(--panel);min-height:0;display:flex;flex-direction:column;border-right:1px solid var(--edge)}
 #picker {justify-content:flex-start;background:none;font-size:19px;padding:0 22px;min-height:62px;border:0;cursor:default;pointer-events:none}
@@ -44,6 +44,7 @@ aside {background:var(--panel);min-height:0;display:flex;flex-direction:column;b
 #listStatus,#more {margin:12px;font-size:15px}
 #listStatus:empty {display:none}
 .day {font-size:15px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.08em;padding:12px 12px 7px}
+.row span:last-child {grid-column:1/-1}
 .row {width:100%;display:grid;grid-template-columns:1fr auto;gap:5px 8px;padding:10px 12px;border:1px solid transparent;text-align:left;background:none}
 .row strong,.row span,.summary h2,.summary p {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .row strong {font-weight:650;font-size:19px}
@@ -155,6 +156,7 @@ dialog p {margin:14px 0;overflow-wrap:anywhere}
 @media(max-width:760px) {
   header {padding:4px 10px;gap:6px}
   #back {font-size:15px}
+  #machine {font-size:13px}
   #suggestedDelta,#delta {font-size:13px}
   h1 {font-size:18px}
   .workspace {display:flex;flex-direction:column}
@@ -163,8 +165,8 @@ dialog p {margin:14px 0;overflow-wrap:anywhere}
   .chevron {display:block}
   #shots {display:none;position:absolute;top:100%;width:100%;background:var(--panel);max-height:58vh;box-shadow:0 15px 20px #0004}
   #picker[aria-expanded=true]+#shots {display:block}
-  main {flex:1;gap:12px;padding:0 12px 14px}
-  .summary {padding-top:14px}
+  main {flex:1;gap:6px;padding:0 12px 8px}
+  .summary {padding-top:8px}
   .summary p,.stat {font-size:13px}
   .stat b {font-size:15px}
   .legend {font-size:13px;gap:9px;padding:12px 4px 2px}
@@ -178,7 +180,7 @@ dialog p {margin:14px 0;overflow-wrap:anywhere}
   #times,.rangeRow,#nudge {gap:6px;font-size:13px}
   #times button {min-width:62px;padding:0 5px;font-size:13px}
   #autoRange {gap:4px;padding-inline:2px}
-  #chart {flex-basis:180px}
+  #chart {flex-basis:145px}
   #reset {padding:0 6px}
   .adjust {gap:10px;margin:0 0 10px}
   h3 {font-size:15px}
@@ -189,6 +191,7 @@ dialog p {margin:14px 0;overflow-wrap:anywhere}
 @media(max-width:520px) {
   dialog {padding:18px}
   #machine,#back span,#reset svg {display:none}
+  header {grid-template-columns:44px 1fr 44px;text-align:center}
   #back {width:44px}
   .controlHead {flex-wrap:wrap}
   .actions {gap:8px}
@@ -198,6 +201,11 @@ dialog p {margin:14px 0;overflow-wrap:anywhere}
   #recordedWarning {width:17px;height:17px}
   .legend span {gap:3px}
   .summary {gap:10px}
+  .summary h2 {font-size:18px}
+  .legend small {font-size:11px}
+  #suggestion {margin-bottom:0;padding-bottom:3px}
+  #back {justify-content:flex-start}
+  footer .primary {min-width:0}
 }
 @media(max-width:360px) {
   #autoRange svg {display:none}

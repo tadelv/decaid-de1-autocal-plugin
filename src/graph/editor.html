@@ -11,7 +11,7 @@
       <svg class="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
     </button>
     <div id="shots">
-      <button id="filter" aria-pressed="true">
+      <button id="filter" aria-pressed="true" disabled>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg>
         <span id="filterText">This profile only</span>
       </button>
@@ -115,7 +115,7 @@
     <label for="original">Original multiplier</label>
     <div class="stepper">
       <button id="decreaseOriginal" type="button" aria-label="Decrease original by 0.001">−</button>
-      <input id="original" inputmode="decimal" autocomplete="off" aria-describedby="originalHint originalError" autofocus>
+      <input id="original" inputmode="decimal" autocomplete="off" aria-describedby="originalHint originalError">
       <button id="increaseOriginal" type="button" aria-label="Increase original by 0.001">+</button>
     </div>
     <small id="originalHint">0.350–2.000 · Saved for this shot in this browser.</small>
