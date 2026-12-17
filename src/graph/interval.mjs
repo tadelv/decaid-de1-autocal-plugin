@@ -190,4 +190,3 @@ export function analyzeShot(shot) {
   const manual = { start: Math.max(stage?.start ?? 0, end - 5), end };
   return { auto, manual, evaluate };
 }
-

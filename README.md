@@ -46,20 +46,31 @@ Either:
 
 ### 4. Choose Auto or Manual
 
-- **Auto** is the usual choice. It starts from the **current supported multiplier the machine shows** — for example ×1.000 or ×2.000; no default is assumed — and it sends **no** calibration command for the start itself. From then on it may adjust the value after usable shots on that profile.
-- **Manual** pins one value you type for that exact profile content on that DE1 (0.350–2.000), applied with **Use manual**. Manual shots do not teach Auto anything.
+Select a mode, review the profile and detected DE1, then tap **Apply**. **Cancel** discards your draft. The large multiplier shows the last machine reading while you edit.
 
-You can switch back and forth. A saved Manual value stays remembered and offered even while the profile runs in Auto, and choosing Auto never overwrites it. Typing in the Manual field does not save anything until you tap **Use manual**.
+- **Auto** is the usual choice. It starts from the **current supported multiplier the machine shows** — for example ×1.000 or ×2.000; no default is assumed — and it sends **no** calibration command for the start itself. From then on it may adjust the value after usable shots on that profile.
+- **Manual** pins a value (0.350–2.000) for this profile version on this DE1. Type it or choose **From shot** to compare recorded machine and scale flow. Manual shots do not teach Auto anything.
+
+In Auto the Manual field and **From shot** stay visible and disabled. Auto ignores the field and preserves your saved Manual value. Applying Auto again restarts learning from the current machine reading.
+
+#### Calculate a Manual value from a shot
+
+1. Select **Manual → From shot**. Choose a shot with scale measurements. Turn off **This profile only** to browse all profiles.
+2. Check **Recorded** and **Current**. Move the blue handles to a steady interval or tap a time for half-second adjustments. **Auto range** restores the detected interval.
+3. **Preview** copies **Suggested** to the slider. Fine-tune the green machine curve against the orange scale curve with the slider or ± buttons. **Reset** returns to the current reading.
+4. **Use ×…** copies the selected value to the Manual field. The back arrow returns without changing the draft. Check any warnings and confirm the active profile and machine before tapping **Apply**.
+
+The graph uses historical data. A close match cannot predict the next shot. See [shot selection and calculation](docs/UI.md#calculate-from-shot) for missing original values and suggestion limits.
 
 Manual ownership follows the profile's host-computed content hash, reported by Decaid as `workflow.profileHash` (the same `profile:<20 lowercase hex>` identity Decaid already uses for profile records). Renaming a profile or editing only its title/author/notes keeps the value. Editing the recipe, temperatures or profile-level targets creates a different content version: it runs **Automatic** by default (the plugin is enabled), the previous value stays stored and Manual for its own version, and returning to that version restores it. Profiles that share a name but not content never share a value, and another DE1 never sees this machine's values. Discovering or switching to a content version never sends a calibration command by itself. An older Decaid build that does not report that field keeps working in **Name-based compatibility mode**, matched by the exact profile name — see [Host identity](#host-identity-content-hash-or-name-based-compatibility-mode).
 
-Earlier plugin versions stored Manual values under the exact profile title. Those entries are preserved exactly as stored. On a host that reports the content hash they are inactive and are never applied by title (they never block the newer content-hash behaviour either), and the panel offers an optional, storage-only rebinding of that one named source to the exact content version shown. **Keep ×… in Manual** records it for this version without sending it; a restart, a rename or any profile change never applies it. Only the ordinary explicit **Use manual** action sends the saved value, through the usual guarded path. The original title-keyed entries are not rewritten or deleted. If saving that choice cannot be confirmed — including a write the host refuses — calibration stays paused until Decaid is restarted so the plugin re-reads what was actually stored; no retry of the choice is offered and no calibration command is sent. On a host that omits the field those same title-keyed entries are the name-based identity, so the entry for the exact current name is the profile's Manual choice.
+Earlier plugin versions stored Manual values under the exact profile title. Those entries are preserved exactly as stored. On a host that reports the content hash they are inactive and are never applied by title (they never block the newer content-hash behaviour either), and the panel offers an optional, storage-only rebinding of that one named source to the exact content version shown. **Keep ×… in Manual** records it for this version without sending it; a restart, a rename or any profile change never applies it. Only the ordinary explicit **Manual → Apply** action sends the saved value, through the usual guarded path. The original title-keyed entries are not rewritten or deleted. If saving that choice cannot be confirmed — including a write the host refuses — calibration stays paused until Decaid is restarted so the plugin re-reads what was actually stored; no retry of the choice is offered and no calibration command is sent. On a host that omits the field those same title-keyed entries are the name-based identity, so the entry for the exact current name is the profile's Manual choice.
 
 ### 5. Check it is ready before your next shot
 
-Read the panel's mode line before you use the machine normally:
+Check the panel before you use the machine normally.
 
-- Look for **Automatic — adjusts after usable shots** (or **Manual — keep ×…**), a read-only **Detected DE1**, a multiplier reading, and **no connection, pause or pending-change warning**. The mode line alone does not prove that the latest read succeeded.
+- After applying, look for the expected **Auto** or **Manual** selection, a read-only **Detected DE1**, a multiplier reading, and **no connection, pause or pending-change warning**. The selection alone does not prove that the latest read succeeded.
 - **Calibration is off** means changes are disabled; **Waiting for a safe startup — resumes automatically** means the plugin is not ready to calibrate yet (for example the machine is busy, still connecting or was briefly unreadable) and will continue by itself; it does not need a mode choice, a setting change or **Check again**. **Connecting to your machine…** means no reading has completed yet.
 - **Waiting for the machine to be idle** or **Wait for the current change to finish.** means a change may still be pending. Wait before starting another shot; use the troubleshooting section if it does not clear.
 
@@ -83,7 +94,7 @@ Auto is per profile: the plugin records a multiplier for each profile it saw a u
 
 **Manual** keeps a chosen multiplier for that exact profile content version and DE1, across shots, profile changes and restart. Renaming or metadata-only edits keep it. A recipe or profile-target edit creates a new content version: that version runs Automatic by default and the old version keeps its own Manual value. Manual shots do not train automatic estimates. **Auto** starts from the multiplier the machine shows at that moment and learns from subsequent usable shots: selecting Auto sends no calibration command and recalls neither an older Automatic value, the machine baseline nor the saved Manual value. Auto can be selected again while already in Automatic to start from the current reading. A content version the plugin has not seen before is adopted from the current reading without any calibration command. That live starting point is saved even when the version has never had a record here, so returning to it never recalls the machine baseline or another version's value. A metadata rename or an imported copy keeps the content hash but not the canonical title/version/steps key: Automatic has no record under that key there either, so it adopts the current reading for it in the same storage-only way and the older key's record is left exactly as it was.
 
-A saved Manual value is remembered independently of the current mode, so Manual **2.000** stays visible and offered while Automatic runs at **×1.000**, and **Use manual** applies it again through the guarded path. Unsaved text is never saved, and selecting Auto never overwrites the remembered value. Returning to a profile still recalls its last effective Automatic calibration or its active Manual choice.
+A saved Manual value is remembered independently of the current mode, so Manual **2.000** stays visible and offered while Automatic runs at **×1.000**, and **Manual → Apply** applies it again through the guarded path. Unsaved text is never saved, and selecting Auto never overwrites the remembered value. Returning to a profile still recalls its last effective Automatic calibration or its active Manual choice.
 
 Manual choices are keyed by the host-computed content hash per DE1, or by the exact profile name on a host that never reports that hash; the panel's More details shows the exact hash (or the name-based mode), the owning machine and whether the stored value is active, remembered or unresolved. Automatic estimates keep their existing title/version/steps key. [Issue #1](https://github.com/tadelv/decaid-de1-autocal-plugin/issues/1) documents this accepted identity model.
 
@@ -101,7 +112,7 @@ Name and hash records are stored separately and never converted into each other.
 
 Only a genuinely absent field is treated as an older host. A value that is present but unreadable (`null`, empty, another type or a malformed string) still pauses calibration with update guidance, and a field that stops being reported after a valid one was seen in the same Decaid session keeps that pause instead of silently switching identity. A failed read is never taken as evidence that the host lacks the field.
 
-Existing title-keyed Manual data written by earlier plugin versions is preserved exactly as stored. On a host that reports the content hash it is inactive and is never applied by title, and its presence never pauses the profile or blocks Automatic; on a host that omits the field those same entries are the name-based identity described above, so an entry for the exact current name is that profile's Manual choice. The panel offers an optional rebinding of one named legacy source to the exact content version shown on a hash host; choosing **Keep … in Manual** stores the source's own value for that content version and records the per-source decision, while choosing **Automatic** records that the version stays Automatic. Neither action rewrites or deletes the original legacy entry, and neither sends a calibration command. A rebound value is stored but not applied: it stays awaiting the ordinary explicit **Use manual** action and is never sent by a restart or a profile change.
+Existing title-keyed Manual data written by earlier plugin versions is preserved exactly as stored. On a host that reports the content hash it is inactive and is never applied by title, and its presence never pauses the profile or blocks Automatic; on a host that omits the field those same entries are the name-based identity described above, so an entry for the exact current name is that profile's Manual choice. The panel offers an optional rebinding of one named legacy source to the exact content version shown on a hash host; choosing **Keep … in Manual** stores the source's own value for that content version and records the per-source decision, while choosing **Automatic** records that the version stays Automatic. Neither action rewrites or deletes the original legacy entry, and neither sends a calibration command. A rebound value is stored but not applied: it stays awaiting the ordinary explicit **Manual → Apply** action and is never sent by a restart or a profile change.
 
 ## If something looks wrong
 
@@ -140,7 +151,7 @@ Other profiles, machine values and histories are preserved; the ledger is not re
 
 **A pause about saved settings is stronger than a connection or identity error.** When a save was refused or never acknowledged, or the stored settings could not be safely read, the plugin cannot know whether your choice reached Decaid's storage. That pause is never replaced by a later missing-hash, read-failure, outside-change or machine-switch message, and **Check again** offers no retry for it: no later write, shot or reconnection resumes calibration from memory that may be stale. Only restarting Decaid re-reads what was actually stored, and what that restart does depends on which choice was being saved:
 
-- **A staged legacy rebinding** — the optional, storage-only **Keep … in Manual** on a host that reports the content hash — stays staged: the value appears as Manual awaiting an explicit **Use manual**, and that restart sends no calibration command.
+- **A staged legacy rebinding** — the optional, storage-only **Keep … in Manual** on a host that reports the content hash — stays staged: the value appears as Manual awaiting an explicit **Manual → Apply**, and that restart sends no calibration command.
 - **An active Manual choice** — an ordinary active Manual value, including an active name-based Manual choice on a host that omits the content hash — is recalled after the restart through the usual guarded path once the stored state has been re-read. That path still re-checks the machine, profile, value and context: when the machine already reads the saved value nothing is sent, and otherwise it may send that saved value once; a value the machine changed outside the plugin still pauses for review instead of being overwritten.
 - **A retained unresolved machine command** is never resent blindly: it stays paused for the explicit reviewed recovery above.
 
@@ -212,7 +223,7 @@ node tools/build-plugin.js .pi/build # separate source.json + installable direct
 npm run fit:offline -- --v2          # current zero-lag fitter, offline sanitized fixtures
 ```
 
-`src/plugin.js`, `src/ui.js` and `src/measurement-helpers.js` are bundled with the shared fitting core by `tools/build-plugin.js`. Runtime ID/version come from the original manifest. No runtime build or npm dependencies are needed on the tablet.
+`tools/build-plugin.js` bundles the controller, fitting core, panel and the browser-only editor in `src/graph/`. Run `npm run build` after changing those sources. Runtime ID/version come from the original manifest. No runtime build or npm dependencies are needed on the tablet.
 
 Current controller and UI tests run against the real compiled bundle. Frozen 1.4 code lives under `test/legacy/` only, with explicitly named legacy tests and `tools/legacy-why-skip.js` for historical diagnostics; it is not bundled. Sanitized real-shot fixtures contain no machine identity or personal shot metadata. The separate historical [observer](observer/README.md) remains research tooling, not a second calibration writer.
 
@@ -225,3 +236,5 @@ The earlier Design and Implementation Plan describe 1.x and remain historical re
 ## License
 
 Auto Flow Calibration’s own code is licensed under the GNU General Public License, either version 3 of the License or (at your option) any later version (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the GPLv3 text.
+
+The graphical editor is adapted from [Graphical Flow Calibrator](https://github.com/snowsnorry/graphical-flow-calibrator) by Oleg Philippov, contributed here under GPL-3.0-or-later. The [original graphical calibrator](https://github.com/Damian-AU/Graphical_Flow_Calibrator) by Damian Brakel inspired that work.
