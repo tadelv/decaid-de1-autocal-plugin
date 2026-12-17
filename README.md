@@ -224,4 +224,4 @@ The earlier Design and Implementation Plan describe 1.x and remain historical re
 
 ## License
 
-Auto Flow Calibration is licensed under the GNU General Public License, version 3 only (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full text.
+Auto Flow Calibration’s own code is licensed under the GNU General Public License, either version 3 of the License or (at your option) any later version (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the GPLv3 text.
