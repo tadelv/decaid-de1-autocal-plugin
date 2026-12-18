@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { readShot } from './calibration.mjs';
 
-// Only the active Streamline skin may frame history across ports.
+// Across ports, trust the serving Streamline origin, including all paths on it.
 export function isLiveSkin(current, referrer, status) {
   const port = status?.port;
   if (status?.serving !== true || !Number.isInteger(port) || port < 1 || port > 65535) return false;
@@ -16,6 +16,7 @@ export function isLiveSkin(current, referrer, status) {
 // The editor only reads Decaid. AutoCal owns the draft and all writes.
 export function historyClient(signal) {
   async function get(path) {
+    signal.throwIfAborted();
     const controller = new AbortController();
     const abort = () => controller.abort();
     const timeout = setTimeout(abort, 15000);

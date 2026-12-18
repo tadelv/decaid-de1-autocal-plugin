@@ -1,16 +1,29 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-test('only the serving skin on the same host can embed history across origins', async () => {
+test('cross-origin history trusts pages on the serving Streamline origin', async () => {
   const { isLiveSkin } = await import('../src/graph/api.mjs');
   const current = 'http://tablet:8080/api/v1/plugins/auto-flow-cal.reaplugin/ui';
   const skin = 'http://tablet:3000/dashboard';
   const status = { serving: true, port: 3000 };
   assert.equal(isLiveSkin(current, skin, status), true);
+  assert.equal(isLiveSkin(current, 'http://tablet:3000/another-page', status), true);
+  assert.equal(isLiveSkin(current, 'https://tablet:3000/dashboard', status), false);
   assert.equal(isLiveSkin(current, 'http://other:3000/', status), false);
   assert.equal(isLiveSkin(current, skin, { serving: false, port: 3000 }), false);
   assert.equal(isLiveSkin(current, skin, { serving: true, port: 5000 }), false);
   assert.equal(isLiveSkin(current, '', status), false);
+});
+
+test('closing the editor prevents new history requests', async t => {
+  const { historyClient } = await import('../src/graph/api.mjs');
+  const controller = new AbortController();
+  const api = historyClient(controller.signal);
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected history read'));
+  controller.abort();
+  await assert.rejects(api.list(0), { name: 'AbortError' });
+  await assert.rejects(api.shot('a'), { name: 'AbortError' });
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test('history reads only the requested page and shot, including non-ASCII profile names', async t => {
