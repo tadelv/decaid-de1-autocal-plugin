@@ -30,6 +30,16 @@ test('the recommendation uses Recorded and the median of window ratios', () => {
   assert.match(model.evaluate({ start: 6, end: 8 }).error, /2.5 s/);
 });
 
+test('a decimal string uses the recorded multiplier without accepting invalid history values', async () => {
+  const { recordedMultiplier } = await import('../src/graph/calibration.mjs');
+  assert.equal(recordedMultiplier({ flowCalibration: '0.850' }), 0.85);
+  const model = example(undefined, '0.850');
+  assert.equal(model.evaluate(model.auto).value, 0.68);
+  for (const flowCalibration of [true, [1], '', '0x1', '0.850g', '0.349', '0.8505', '2.001']) {
+    assert.equal(recordedMultiplier({ flowCalibration }), null);
+  }
+});
+
 test('each sensor clock is interpolated independently and stale scale frames are deduplicated', () => {
   const model = example((m, s, i) => {
     const offset = (i % 2) * 100 + 50;

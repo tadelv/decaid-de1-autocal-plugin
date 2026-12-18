@@ -27,13 +27,20 @@ export function validMultiplier(value) {
     Math.abs(value - Math.round(value * 1000) / 1000) < 1e-9;
 }
 
+// Normalize historical values only. Keep the editor's numeric checks strict.
+export function recordedMultiplier(machine) {
+  const raw = machine?.flowCalibration;
+  const value = typeof raw === 'string' && /^\d*\.?\d+$/.test(raw.trim()) ? Number(raw) : raw;
+  return validMultiplier(value) ? value : null;
+}
+
 export function readShot(record, requestedId) {
   if (!record || String(record.id) !== requestedId) throw Error('The requested shot was not returned.');
   const workflow = record.workflow || {};
   const machine = workflow.machine;
-  const recorded = validMultiplier(machine?.flowCalibration);
-  const base = recorded ? machine.flowCalibration : 1;
-  const baseSource = recorded ? 'recorded' : 'default';
+  const recorded = recordedMultiplier(machine);
+  const base = recorded ?? 1;
+  const baseSource = recorded === null ? 'default' : 'recorded';
   const rows = Array.isArray(record.measurements) ? record.measurements : [];
   const flow = series(rows, 'machine', 'flow');
   const scale = series(rows, 'scale', 'weightFlow');

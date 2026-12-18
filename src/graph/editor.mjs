@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { identityWarning, seconds, validMultiplier } from './calibration.mjs';
+import { identityWarning, recordedMultiplier, seconds, validMultiplier } from './calibration.mjs';
 import { recordedControls } from './recorded.mjs';
 import { historyClient } from './api.mjs';
 import { chart } from './chart.mjs';
@@ -56,13 +56,13 @@ export function startEditor(root, view, done) {
     const row = document.createElement('button');
     row.className = 'row';
     row.setAttribute('aria-current', String(id === selected));
-    const base = r.workflow?.machine?.flowCalibration;
+    const base = recordedMultiplier(r.workflow?.machine);
     const weight = amounts(r) || r.workflow?.context?.coffeeName || 'Espresso';
     if (filterName) {
-      row.append(textNode('strong', time), textNode('b', validMultiplier(base) ? format(base) : ''), textNode('span', weight));
+      row.append(textNode('strong', time), textNode('b', base === null ? '' : format(base)), textNode('span', weight));
     } else {
       row.append(textNode('strong', title(r)), textNode('time', time), textNode('span', weight),
-        textNode('small', validMultiplier(base) ? format(base) : ''));
+        textNode('small', base === null ? '' : format(base)));
     }
     row.onclick = () => select(id);
     records.set(id, row);
