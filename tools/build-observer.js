@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createExperimentalFlowFitter } = require('./experimental-flow-fit');
 const { createMeasurementHelpers } = require('../src/measurement-helpers');
+const { buildEditor } = require('./build-editor');
 const root = path.join(__dirname, '..');
 
 function buildBundle(directory, primaryZeroOnly = false) {
@@ -11,7 +12,9 @@ function buildBundle(directory, primaryZeroOnly = false) {
   const plugin = (production ? 'var FLOW_CAL_METADATA = ' + JSON.stringify({ id: manifest.id, version: manifest.version }) + ';\n' : '') +
     createMeasurementHelpers.toString() + '\n' + factory + '\n' +
     'var experimentalFitFlow = createExperimentalFlowFitter(createMeasurementHelpers(), ' + JSON.stringify({ primaryZeroOnly }) + ');\n' +
-    (production ? fs.readFileSync(path.join(root, 'src/ui.js'), 'utf8') + '\n' : '') +
+    (production ? 'var FLOW_PANEL_CSS = ' + JSON.stringify(fs.readFileSync(path.join(root, 'src/panel.css'), 'utf8')) + ';\n' +
+      'var FLOW_EDITOR = ' + JSON.stringify(buildEditor()) + ';\n' +
+      fs.readFileSync(path.join(root, 'src/ui.js'), 'utf8') + '\n' : '') +
     fs.readFileSync(path.join(root, production ? 'src/plugin.js' : directory + '/plugin.js'), 'utf8');
   return { manifest, plugin };
 }

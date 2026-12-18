@@ -1,0 +1,129 @@
+<header>
+  <button id="back" aria-label="Back to Flow calibration"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg><span>Flow calibration</span></button>
+  <h1>Calculate from shot</h1>
+  <span id="machine"></span>
+</header>
+<div class="workspace">
+  <aside id="history">
+    <button id="picker" aria-expanded="false" aria-controls="shots">
+      <svg viewBox="0 0 24 24"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 1.4 7M12 7v5l3 2"/></svg>
+      <span id="historyTitle">Shot history</span>
+      <svg class="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div id="shots">
+      <button id="filter" aria-pressed="true" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18l-7 8v5l-4 2v-7z"/></svg>
+        <span id="filterText">This profile only</span>
+      </button>
+      <div id="list"></div>
+      <p id="listStatus" role="status"></p>
+      <button id="retry" hidden>Retry</button>
+      <button id="more" hidden>Load older shots</button>
+    </div>
+  </aside>
+  <main>
+    <section class="summary">
+      <div>
+        <h2 id="title">Loading shot…</h2>
+        <p id="meta"></p>
+      </div>
+      <button id="recordedControl" class="stat" disabled>
+        Recorded
+        <span>
+          <svg id="recordedWarning" hidden aria-hidden="true" viewBox="0 0 24 24"><path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v4m0 4h.01"/></svg>
+          <b id="recorded">—</b>
+        </span>
+      </button>
+      <div class="stat">Current<b id="current">—</b></div>
+    </section>
+    <section class="plot">
+      <div class="legend">
+        <span><i></i>Machine flow <small>ml/s</small></span>
+        <span><i></i>Weight flow <small>g/s</small></span>
+        <span><i></i>Original</span>
+      </div>
+      <div id="chart">
+        <canvas id="canvas" tabindex="0" aria-label="Flow over time. Use left and right arrows to inspect readings."></canvas>
+        <div id="selection" hidden>
+          <div id="band"></div>
+          <button class="handle" id="startHandle" aria-label="Adjust range start"></button>
+          <button class="handle" id="endHandle" aria-label="Adjust range end"></button>
+        </div>
+        <output id="tooltip" hidden></output>
+        <p id="empty">Loading measurements…</p>
+      </div>
+      <div id="rangeTools" hidden>
+        <div class="rangeRow">
+          <div id="times">
+            <button id="startTime" aria-controls="nudge"></button>
+            <span>–</span>
+            <button id="endTime" aria-controls="nudge"></button>
+            <span id="length"></span>
+          </div>
+          <button id="selectRange" hidden>Select range</button>
+          <button id="autoRange">
+            <svg viewBox="0 0 24 24"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 1.4 7"/></svg>Auto range
+          </button>
+        </div>
+        <div id="nudge" hidden>
+          <button id="earlier">−0.5 s</button>
+          <b id="boundary"></b>
+          <button id="later">+0.5 s</button>
+          <button id="done">Done</button>
+        </div>
+      </div>
+      <p class="flowNote">Machine flow (ml/s) and scale flow (g/s) may differ due to water density, dissolved coffee and water retained in the puck. Aim for a close match during steady flow.</p>
+    </section>
+    <section class="controls">
+      <div id="suggestion" hidden>
+        <div class="controlHead">
+          <h3>Suggested</h3>
+          <output id="suggested" aria-live="polite">—</output>
+          <span id="suggestedDelta"></span>
+          <button id="preview" disabled>Preview</button>
+        </div>
+        <p id="rangeMessage" role="status"></p>
+      </div>
+      <div class="controlHead">
+        <h3>Flow multiplier</h3>
+        <output id="multiplier" for="slider">—</output>
+        <span id="delta"></span>
+        <button id="reset">
+          <svg viewBox="0 0 24 24"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 1.4 7"/></svg>Reset
+        </button>
+      </div>
+      <div class="adjust">
+        <button id="minus" aria-label="Decrease by 0.001">−</button>
+        <div class="track">
+          <input id="slider" type="range" min="350" max="2000" step="1" value="1000" aria-label="Flow multiplier">
+          <i id="suggestedMark" hidden aria-hidden="true"></i>
+          <div class="ticks" aria-hidden="true"><span>0.350</span><span>2.000</span></div>
+        </div>
+        <button id="plus" aria-label="Increase by 0.001">+</button>
+      </div>
+      <footer>
+        <p id="status" role="status"></p>
+        <button class="primary" id="use" disabled>Use value</button>
+      </footer>
+    </section>
+  </main>
+</div>
+<dialog id="originalDialog" aria-labelledby="originalTitle" aria-describedby="originalNote">
+  <h2 id="originalTitle">Original multiplier unknown</h2>
+  <p id="originalNote">Older imports may omit the multiplier used for the shot. The default is 1.000. If you know the original value, enter it here.</p>
+  <form id="originalForm">
+    <label for="original">Original multiplier</label>
+    <div class="stepper">
+      <button id="decreaseOriginal" type="button" aria-label="Decrease original by 0.001">−</button>
+      <input id="original" inputmode="decimal" autocomplete="off" aria-describedby="originalHint originalError">
+      <button id="increaseOriginal" type="button" aria-label="Increase original by 0.001">+</button>
+    </div>
+    <small id="originalHint">0.350–2.000 · Saved for this shot in this browser.</small>
+    <small id="originalError" role="status"></small>
+    <div class="actions">
+      <button type="button" id="useDefault">Use default</button>
+      <button type="button" id="cancelOriginal">Cancel</button>
+      <button type="submit" class="primary" id="saveOriginal">Save</button>
+    </div>
+  </form>
+</dialog>
