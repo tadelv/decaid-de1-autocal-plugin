@@ -30,10 +30,10 @@ function signals(shot) {
       continue;
     }
     const t = seconds(m.timestamp) - shot.start;
-    // Match the plotted flow's first sample at each timestamp. The scale above
-    // has its own clock. Never reorder stages to repair a backwards machine clock.
+    // Keep the first machine sample within timestamp rounding tolerance.
+    // The independent scale reading has already been collected above.
     const previous = frames.at(-1)?.end ?? -Infinity;
-    if (t === previous) continue;
+    if (Math.abs(t - previous) <= timeEpsilon) continue;
     if (!Number.isFinite(t) || t < previous || !Number.isInteger(m.profileFrame) ||
         !Number.isFinite(m.pressure) || !Number.isFinite(m.flow)) return null;
     if (!frame || frame.id !== m.profileFrame) {

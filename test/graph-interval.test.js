@@ -64,6 +64,20 @@ test('repeated machine timestamps keep the first flow and independent scale read
   assert.equal(model.evaluate(model.auto).value, 0.68);
 });
 
+test('sub-microsecond machine clock jitter counts as a duplicate in either direction', () => {
+  for (const jitter of [-0.5e-6, 0.5e-6]) {
+    const model = example((m, s, i) => {
+      m.timestamp = s.timestamp = i / 10;
+      if (i === 50) {
+        m.timestamp = 4.9 + jitter;
+        m.flow = 9;
+      }
+    });
+    assert.deepEqual(model.auto, { start: 2.5, end: 12 });
+    assert.equal(model.evaluate(model.auto).value, 0.68);
+  }
+});
+
 test('prefer final stage even if shorter, allow earlier fallback and never span a transition', () => {
   const last = example((m, s, i) => { m.profileFrame = i < 90 ? 5 : 0; });
   assert.deepEqual(last.auto, { start: 9, end: 12 });
