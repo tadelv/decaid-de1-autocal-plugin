@@ -142,6 +142,15 @@ test('UI states distinguish off, pending and held; HTTP write methods have no ef
   h.state.held = 'external_change_detected'; assert.match((await h.model()).mode, /paused/i);
 });
 
+test('the bundled graph template includes the editor layout and both themes', () => {
+  const html = harness().page().body;
+  const style = html.match(/<template id="graph-template">\s*<style>([\s\S]*?)<\/style>/);
+  assert.ok(style, 'expected inline editor styles in the installed UI');
+  assert.match(style[1], /:host\s*\{[^}]*color-scheme:\s*dark/);
+  assert.match(style[1], /:host\(\.light\)\s*\{[^}]*color-scheme:\s*light/);
+  assert.match(style[1], /\.workspace\s*\{/);
+});
+
 test('overlay is themed, escaped, responsive and offers explicit mode controls, with strict framing origin extraction', () => {
   const h = harness(); h.state.decisions[0].shotId = '</script><img onerror=evil()>';
   const response = h.ui.handle({ endpoint: 'ui', query: { theme: 'dark', returnTo: 'javascript:evil()' }, headers: { Referer: 'http://skin.home:8044/dashboard' } });
@@ -191,8 +200,8 @@ function browser(h = harness(), editor) {
     addEventListener(type, fn) { documentEvents[type] = fn; }, removeEventListener(type) { delete documentEvents[type]; } };
   if (editor) {
     document.body = { append() {} };
-    document.createElement = () => ({ attachShadow: () => ({ append() {} }), remove() {} });
-    elements['graph-template'].content = { cloneNode() {} };
+    document.createElement = () => ({ attachShadow: () => ({ append(node) { b.shadowContent = node; } }), remove() {} });
+    elements['graph-template'].content = { cloneNode(deep) { return deep ? 'graph content' : null; } };
     elements['from-shot'].focus = () => {};
   }
   const window = { parent: { postMessage: m => messages.push(m) }, location: { href: 'http://tablet:8080/api/v1/plugins/test/ui?embed=1' },
@@ -337,6 +346,7 @@ test('the editor only changes the Manual draft, and Back preserves unsaved input
   e['manual-value'].listeners.input();
   e['from-shot'].listeners.click();
   assert.equal(e.card.hidden, true);
+  assert.equal(b.shadowContent, 'graph content');
   assert.equal(b.messages.at(-1).width, 1100);
   await e['override-form'].listeners.submit({ preventDefault() {} });
   finish();
