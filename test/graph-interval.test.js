@@ -41,6 +41,19 @@ test('each sensor clock is interpolated independently and stale scale frames are
   assert.equal(model.evaluate(model.auto).value, 0.68);
 });
 
+test('repeated machine timestamps keep the first flow and independent scale readings', () => {
+  const model = example((m, s, i) => {
+    // The scale updates twice as often. Dropping whole rows would bias the ratio.
+    s.weightFlow = i % 2 ? 2.2 : 1.8;
+    if (i % 2) {
+      m.timestamp -= 100;
+      m.flow = 9;
+    }
+  });
+  assert.deepEqual(model.auto, { start: 2.5, end: 12 });
+  assert.equal(model.evaluate(model.auto).value, 0.68);
+});
+
 test('prefer final stage even if shorter, allow earlier fallback and never span a transition', () => {
   const last = example((m, s, i) => { m.profileFrame = i < 90 ? 5 : 0; });
   assert.deepEqual(last.auto, { start: 9, end: 12 });

@@ -30,9 +30,12 @@ function signals(shot) {
       continue;
     }
     const t = seconds(m.timestamp) - shot.start;
-    if (!Number.isFinite(t) || !Number.isInteger(m.profileFrame) ||
-        !Number.isFinite(m.pressure) || !Number.isFinite(m.flow) ||
-        (frames.length && t <= frames.at(-1).end)) return null;
+    // Match the plotted flow's first sample at each timestamp. The scale above
+    // has its own clock. Never reorder stages to repair a backwards machine clock.
+    const previous = frames.at(-1)?.end ?? -Infinity;
+    if (t === previous) continue;
+    if (!Number.isFinite(t) || t < previous || !Number.isInteger(m.profileFrame) ||
+        !Number.isFinite(m.pressure) || !Number.isFinite(m.flow)) return null;
     if (!frame || frame.id !== m.profileFrame) {
       frame = { id: m.profileFrame, start: t, points: [] };
       frames.push(frame);
