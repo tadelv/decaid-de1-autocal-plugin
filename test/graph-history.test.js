@@ -37,6 +37,7 @@ test('a different historical profile version is silent while missing data and ma
   const machine = { provenanceStatus: 'captured', model: 'DE1Plus', serialNumber: '123' };
   assert.equal(identityWarning({ machine, hash: view.profileHash }, view), '');
   assert.match(identityWarning({}, view), /unverified/);
+  assert.match(identityWarning({ machine, hash: view.profileHash }, { target: null }), /current machine is unverified/);
   assert.equal(identityWarning({ machine }, view), 'The original profile version is unverified.');
   const hash = 'profile:00000000000000000000';
   assert.equal(identityWarning({ machine, hash }, view), '');

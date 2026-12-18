@@ -6,6 +6,7 @@ import { chart } from './chart.mjs';
 import { rangeControls, percentage } from './range.mjs';
 
 export function startEditor(root, view, done) {
+  if (!view?.profile?.title || !view.target) return done();
   const $ = id => root.getElementById(id);
   const controller = new AbortController();
   const api = historyClient(controller.signal);

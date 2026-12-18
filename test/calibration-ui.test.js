@@ -328,6 +328,22 @@ test('browser submits explicit manual/Auto commands, validates decimals and keep
   assert.equal(e['manual-value'].value, '0.750');
 });
 
+test('From shot requires a profile title and machine even when opened directly', async () => {
+  const { startEditor } = await import('../src/graph/editor.mjs');
+  for (const missing of [{ profile: null }, { profile: { title: '' } }, { target: null }]) {
+    const b = browser(harness(), () => assert.fail('opened an unavailable editor'));
+    Object.assign(b.model, missing);
+    await new Promise(resolve => setImmediate(resolve));
+    selectMode(b.elements, 'manual');
+    assert.equal(b.elements['from-shot'].disabled, true);
+    b.elements['from-shot'].listeners.click();
+
+    const results = [];
+    startEditor(null, b.model, result => results.push(result));
+    assert.deepEqual(results, [undefined]);
+  }
+});
+
 test('the editor only changes the Manual draft, and Back preserves unsaved input', async () => {
   let finish;
   const b = browser(harness(), (_, view, done) => {

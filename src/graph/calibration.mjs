@@ -78,6 +78,8 @@ export function identityWarning(shot, view) {
   const warnings = [];
   if (unknownMachine) {
     warnings.push('The original machine is unverified.');
+  } else if (!view?.target) {
+    warnings.push('The current machine is unverified.');
   } else if (machine.model !== view.target.model || String(machine.serialNumber) !== String(view.target.serial)) {
     warnings.push('This shot is from a different machine.');
   }
